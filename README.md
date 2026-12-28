@@ -7,21 +7,36 @@ Bringt einen Commodore 128 mit [Kung Fu Flash 2](https://codeberg.org/KimJorgens
 - **[Anleitung](ANLEITUNG.md)**: alles von der Verkabelung bis zur Fehlersuche
 - **[Lizenzen und Dank](LIZENZEN.md)**
 
+## Neu: C128-Programme und DNP direkt aus dem KFF2-Menü
+
+Beides geht mit dem Original und mit „enhanced“ nicht.
+
+- **C128-Programme starten.** Programm im Menü des KFF2 auswählen, RETURN drücken, es startet im C128-Modus. Das geht direkt von der SD-Karte und aus D64, D71, D81 und DNP. Das Programm kann danach weitere Dateien **nachladen und speichern**.
+- **DNP-Abbilder öffnen.** Das Menü zeigt sie samt Unterordnern an und startet Programme daraus.
+
+**Grenzen:** DNP geht nur lesend. Als C128-Programm zählt die Startadresse $1C01, alles andere startet wie gewohnt im C64-Modus. Schnelllader und Bootdisketten ohne ein solches Programm gehen nicht. Der Start aus D81 ist noch nicht am echten C128 geprüft.
+
 ## So sieht es aus
 
-**Bildschirm und Tastatur des C128 im Browser**, daneben der Debugger
+**Debugger im Browser**, links der Bildschirm des C128, rechts das angehaltene Programm mit Registern, Befehlen und Speicher
 
-![Weboberfläche mit dem 80-Zeichen-Bildschirm des C128](bilder/bildschirm.jpg)
+![Weboberfläche mit dem Bildschirm des C128 und einem angehaltenen Maschinenprogramm](bilder/debugger.jpg)
 
 **Dateien auf der SD-Karte im KFF2**, ohne sie herauszunehmen
 
 ![Dateiliste der SD-Karte in der Weboberfläche](bilder/dateien.jpg)
 
-**TERM128**, das BBS-Terminal für den 80-Zeichen-Bildschirm
+**TERM128**, das BBS-Terminal für den 80-Zeichen-Bildschirm, während einer Verbindung und mit seinem Telefonbuch
+
+![TERM128 mit einer Mailbox verbunden, Menü in ANSI-Farben](bilder/bbs.png)
 
 ![Telefonbuch von TERM128](bilder/term128.png)
 
-Die Bilder stammen aus einer Testumgebung mit Emulator und Beispieldateien.
+**Spielräume**, hier im Beispielspiel aus dem Baukasten
+
+![Raumliste am C128 mit offenen Räumen und einem Raum mit Passwort](bilder/raeume.png)
+
+Die Bilder stammen aus einer Testumgebung mit Emulator und Beispieldateien. Mailbox und Mitspieler darin sind erfunden.
 
 ## Vergleich mit der Originalfirmware
 
@@ -42,9 +57,9 @@ Kung Fu Flash 2 MP baut auf der Fassung „enhanced“ von r107sl auf, und die w
 | Verbindung ins WLAN über einen ESP32 | – | – | ✅ |
 | Bildschirm und Tastatur des C128 im Browser | – | – | ✅ nur Text |
 | Debugger im Browser | – | – | ✅ |
-| C128-Programme (ab $1C01) aus dem KFF2-Menü starten, im C128-Modus | – | – | ✅ |
+| **C128-Programme (ab $1C01) aus dem KFF2-Menü starten, im C128-Modus** | – | – | ✅ |
 | Nachladen und Speichern für so gestartete Programme | – | – | ✅ |
-| DNP-Abbilder im Menü | – | – | ✅ nur lesen |
+| **DNP-Abbilder im KFF2-Menü** | – | – | ✅ nur lesen |
 | Ordner auf dem Rechner als Laufwerk 11 | – | – | ✅ |
 | BBS-Terminal mit 80 Zeichen und ANSI-Farben | – | – | ✅ |
 | Spieleserver und Baukasten für eigene Mehrspieler-Spiele | – | – | ✅ |
