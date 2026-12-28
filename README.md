@@ -14,7 +14,7 @@ Beides geht mit dem Original und mit „enhanced“ nicht.
 - **C128-Programme starten.** Programm im Menü des KFF2 auswählen, RETURN drücken, es startet im C128-Modus. Das geht direkt von der SD-Karte und aus D64, D71, D81 und DNP. Das Programm kann danach weitere Dateien **nachladen und speichern**.
 - **DNP-Abbilder öffnen.** Das Menü zeigt sie samt Unterordnern an und startet Programme daraus.
 
-**Grenzen:** DNP geht nur lesend. Als C128-Programm zählt die Startadresse $1C01, alles andere startet wie gewohnt im C64-Modus. Schnelllader und Bootdisketten ohne ein solches Programm gehen nicht. Der Start aus D81 ist noch nicht am echten C128 geprüft.
+**Grenzen:** DNP geht nur lesend. Als C128-Programm zählt die Startadresse $1C01, alles andere startet wie gewohnt im C64-Modus. Schnelllader und Bootdisketten ohne ein solches Programm gehen nicht.
 
 ## So sieht es aus
 

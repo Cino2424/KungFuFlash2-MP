@@ -570,7 +570,7 @@ Geprüft an einem C128DCR (PAL) mit KFF2-Firmware 2.T8. Teile davon liefen mit d
 | Bildschirm mit 40 und 80 Zeichen, Tippen, RUN/STOP | ja |
 | Dateien auf der KFF2-Karte über die Webseite | ja |
 | SD2IEC über die Webseite | ja, Dateien bis 20 KB |
-| C128-Programme aus dem KFF2-Menü, Nachladen und Speichern | ja, auch 22 Minuten Dauertest. D81 nicht |
+| C128-Programme aus dem KFF2-Menü, Nachladen und Speichern | ja, auch 22 Minuten Dauertest. Aus D81 nur der Start |
 | Start von der Webseite, C128 und C64 | ja |
 | REU neben der Netzverbindung | ja |
 | Debugger | ja, die Knöpfe im Browser nur mit einem Emulator |
