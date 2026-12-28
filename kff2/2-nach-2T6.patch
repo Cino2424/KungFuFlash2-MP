@@ -1,0 +1,768 @@
+diff --git a/firmware/cartridges/t80web.h b/firmware/cartridges/t80web.h
+index 79ac460..f977f11 100644
+--- a/firmware/cartridges/t80web.h
++++ b/firmware/cartridges/t80web.h
+@@ -4,7 +4,7 @@
+ 
+    Request, written in ascending order and right aligned, $DFFF starts it:
+      data (n) | $DFF8 command, tag, n, CRC-32 of command, tag, n, data (4) | any byte
+-   Answer, read from $DF00:
++   Answer, read from $DF00, or from $DF20 while the REU is on (term80.c):
+      "KW81" | tag, status, n, CRC-32 of tag, status, n, data (4) | data (n)
+    Numbers are little endian. A repeated request gets the same answer again
+    without being executed twice. A wrong CRC never changes anything.
+@@ -163,10 +163,26 @@ static u8 w80_verify(void)
+     w80_state=W80_CHECKED;
+     return W80_OK;
+ }
++/* The file at path is about to be replaced, renamed or deleted. An open listing always
++   ends, its entry numbers may change. A file or DNP opened by the C128 stays open
++   unless it is this one, known by its first cluster. Only between transfers, uses w80_file. */
++static void w80_release(const char *path)
++{
++    if (sd80_opened) {
++        FRESULT r=f_open(&w80_file,path,FA_READ);
++        bool other=r==FR_NO_FILE;       // nothing there yet, or a directory
++        if (r==FR_OK) {
++            other=w80_file.obj.sclust!=sd80_image.obj.sclust;
++            f_close(&w80_file);
++        }
++        if (other) return;
++    }
++    sd80_close();
++}
+ static u8 w80_commit(void)
+ {
+     if (w80_state!=W80_CHECKED) return W80_STATE;
+-    sd80_close();               // DNP128 may have the old file open
++    w80_release(w80_path);      // DNP128 may have the old file open
+     FRESULT r;
+     if (w80_stamp) {            // the KFF2 has no clock, the Mac knows the date
+         w80_info.fdate=w80_stamp>>16; w80_info.ftime=w80_stamp;
+@@ -229,8 +245,14 @@ static u8 w80_delete(const u8 *d, u8 n)
+ {
+     u8 s=w80_listed(d,n);
+     if (s!=W80_OK) return s;
+-    sd80_close();               // DNP128 may have it open
+-    return w80_error(f_unlink(w80_path));       // refuses a directory with content
++    w80_release(w80_path);      // DNP128 may have it open
++    FRESULT r=f_unlink(w80_path);               // refuses a directory with content
++    // and the current directory of the C128: leave that, but only if it helps
++    if (r==FR_DENIED && d[0] && f_getcwd(w80_old,sizeof w80_old)==FR_OK && f_chdir("/")==FR_OK) {
++        r=f_unlink(w80_path);
++        if (r!=FR_OK) f_chdir(w80_old);
++    }
++    return w80_error(r);
+ }
+ static u8 w80_source(const u8 *d, u8 n)
+ {
+@@ -256,7 +278,7 @@ static u8 w80_rename(const u8 *d, u8 n)
+     // the same name in other letters is allowed, a place inside itself is not
+     if (w80_inside(w80_path,w80_from) && w80_path[strlen(w80_from)]) return W80_BAD;
+     if (w80_listing) { f_closedir(&w80_dir); w80_listing=false; }
+-    sd80_close();
++    w80_release(w80_from);
+     FRESULT r=f_rename(w80_from,w80_path);
+     w80_from[0]=0;
+     return w80_error(r);
+diff --git a/firmware/cartridges/term80.c b/firmware/cartridges/term80.c
+index 1f0a92b..9acec64 100644
+--- a/firmware/cartridges/term80.c
++++ b/firmware/cartridges/term80.c
+@@ -91,6 +91,52 @@ FORCE_INLINE void t80rom_write_handler(u32 control,u32 addr,u32 data)
+ }
+ C64_BUS_HANDLER(t80rom)
+ 
++// 2.T7: the same with the REU on. The REU keeps $DF00-$DF1F, where it has its
++// registers. Requests of t80web.h start at $DF23 and stay where they are, answers
++// move up by 32 bytes: $DF20 to $DFFF instead of $DF00 to $DFDF. The ROM is optional.
++#define T80_REU_REGS 32
++static u8 t80_rom_on;
++// REMOTE128 reads every request back, and here $DFFF is also the last byte of the
++// answer. Only a block read from its first byte on asks for the next one.
++static u8 t80_from_start;
++void t80reu_handler(void);
++FORCE_INLINE bool t80reu_read_handler(u32 control, u32 addr)
++{
++    if ((control & (C64_ROML|C64_ROMH)) != (C64_ROML|C64_ROMH)) {
++        if (!t80_rom_on) return false;
++        return t80rom_read_handler(control, addr);
++    }
++    if (!(control & C64_IO2)) {
++        u32 reg=addr & 255;
++        if (reg<T80_REU_REGS) return reu_read_handler(control, addr);
++        C64_DATA_WRITE(w80_rsp[reg-T80_REU_REGS]);
++        if (reg==T80_REU_REGS) t80_from_start=1;
++        else if (reg==T80_REU_REGS+W80_LAST && t80_from_start) { t80_from_start=0; w80_adv=1; }
++        return true;
++    }
++    return t80_read_handler(control, addr);
++}
++FORCE_INLINE void t80reu_write_handler(u32 control,u32 addr,u32 data)
++{
++    // The REU needs the late data as well, a wrong command would start a transfer.
++    // At $FF00 the wait lets the write to the MMU finish before DMA takes the bus.
++    if (!(control & C64_IO2) && (addr & 255)<T80_REU_REGS) {
++        T80_WRITE_WAIT();
++        reu_write_handler(control, addr, (u8)C64_DATA_READ());
++        return;
++    }
++    if ((control & (C64_IO1|C64_IO2)) == (C64_IO1|C64_IO2)) {
++        if ((addr & 0xffff)==0xff00) {
++            T80_WRITE_WAIT();
++            reu_write_handler(control, addr, 0);
++        }
++        return;
++    }
++    if (!(control & C64_IO2)) t80_from_start=0;
++    t80_write_handler(control, addr, data);
++}
++C64_BUS_HANDLER(t80reu)
++
+ static bool t80_load_rom(void)
+ {
+     FIL file;
+@@ -115,6 +161,11 @@ static void t80_set_rate(void)
+     USART3->CR1|=USART_CR1_UE;
+     t_rate=want;
+ }
++static void t80_reu_init(bool rom)
++{
++    t80_rom_on=rom;
++    reu_handler_init(t80reu_handler);
++}
+ static void t80_loop(void)
+ {
+     for (;;) {
+diff --git a/firmware/d64.c b/firmware/d64.c
+index 8ccd664..6cc1c0b 100644
+--- a/firmware/d64.c
++++ b/firmware/d64.c
+@@ -31,7 +31,8 @@
+ #define MAX_SWAP_ENTRIES 16
+ #define SWAP_ENTRY_LEN   128
+ 			
+-static char swap_list[MAX_SWAP_ENTRIES][SWAP_ENTRY_LEN];
++// Not initialized, only valid up to swap_count. The fast RAM is full.
++__attribute__((__section__(".sram2.5"))) static char swap_list[MAX_SWAP_ENTRIES][SWAP_ENTRY_LEN];
+ static u8 swap_index = 0;
+ static u8 swap_count = 0;
+ 
+@@ -79,10 +80,25 @@ static FSIZE_t d81_get_offset(D64_TS ts)
+                     D64_SECTOR_LEN;
+ }
+ 
++static FSIZE_t dnp_get_offset(D64_TS ts)
++{
++    if (!ts.track)
++    {
++        log("Invalid track/sector");
++        return -1;
++    }
++
++    return ((FSIZE_t)(ts.track-1) << 16) + (FSIZE_t)ts.sector * D64_SECTOR_LEN;
++}
++
+ static bool d64_seek(D64_IMAGE *image, D64_TS ts)
+ {
+     FSIZE_t offset;
+-    if (image->type == D64_TYPE_D81)
++    if (image->type == D64_TYPE_DNP)
++    {
++        offset = dnp_get_offset(ts);
++    }
++    else if (image->type == D64_TYPE_D81)
+     {
+         offset = d81_get_offset(ts);
+     }
+@@ -132,7 +148,7 @@ static inline bool d64_read_next(D64 *d64)
+ 
+ static bool d64_seek_write(D64_IMAGE *image, void *buffer, D64_TS ts)
+ {
+-    return d64_seek(image, ts) &&
++    return image->type != D64_TYPE_DNP && d64_seek(image, ts) &&
+            file_write(&image->file, buffer, D64_SECTOR_LEN) == D64_SECTOR_LEN;
+ }
+ 
+@@ -153,7 +169,11 @@ static bool d64_write_current(D64 *d64)
+ 
+ static void d64_rewind_dir(D64 *d64)
+ {
+-    if (d64->image->type == D64_TYPE_D81)
++    if (d64->image->type == D64_TYPE_DNP)
++    {
++        d64->sector.next = d64->image->header.next;
++    }
++    else if (d64->image->type == D64_TYPE_D81)
+     {
+         d64->sector.next.track = D81_TRACK_DIR;
+         d64->sector.next.sector = D81_SECTOR_DIR;
+@@ -168,8 +188,39 @@ static void d64_rewind_dir(D64 *d64)
+     d64->data_ptr = -1;
+ }
+ 
++// Makes the directory with its header at ts the current one, if there is one
++T80_FLASH static bool dnp_enter(D64_IMAGE *image, D64_TS ts)
++{
++    D64_SECTOR *header = &image->bam;   // not used by a DNP otherwise
++    if (!d64_read_from(image, header, ts) || header->data[0] != DNP_DOS_VERSION)
++    {
++        return false;
++    }
++
++    image->header = *header;
++    return true;
++}
++
++static inline D64_TS dnp_parent(D64_IMAGE *image)
++{
++    D64_TS ts = {image->header.data[DNP_PARENT], image->header.data[DNP_PARENT+1]};
++    return ts;
++}
++
++static inline bool dnp_in_root(D64_IMAGE *image)
++{
++    return image->header.current.track == DNP_TRACK_ROOT &&
++           image->header.current.sector == DNP_SECTOR_ROOT;
++}
++
+ static bool d64_read_header(D64_IMAGE *image)
+ {
++    if (image->type == D64_TYPE_DNP)
++    {
++        D64_TS root = {DNP_TRACK_ROOT, DNP_SECTOR_ROOT};
++        return dnp_enter(image, root);
++    }
++
+     D64_TS ts = {D64_TRACK_DIR, D64_SECTOR_HEADER};
+     if (image->type == D64_TYPE_D81)
+     {
+@@ -232,7 +283,8 @@ static bool d64_write_bam(D64 *d64)
+ 
+ static char * d64_get_diskname(D64 *d64)
+ {
+-    if (d64->image->type == D64_TYPE_D81)
++    // Same place in the header of a DNP
++    if (d64->image->type == D64_TYPE_D81 || d64->image->type == D64_TYPE_DNP)
+     {
+         return d64->image->d81_header.diskname;
+     }
+@@ -285,6 +337,11 @@ static u16 d81_calc_blocks_free(D81_BAM_SECTOR *bam, bool side2)
+ static u16 d64_get_blocks_free(D64 *d64)
+ {
+     D64_IMAGE *image = d64->image;
++    if (d64->image->type == D64_TYPE_DNP)
++    {
++        return 0;           // read only
++    }
++
+     if (d64->image->type == D64_TYPE_D81)
+     {
+         u16 blocks_free = d81_calc_blocks_free(&image->d81_bam1, false);
+@@ -300,7 +357,8 @@ static D64_DIR_ENTRY * d64_read_next_dir(D64 *d64)
+     if (d64->data_ptr >= (ARRAY_COUNT(d64->dir.entries) - 1))
+     {
+         // Allow up to 320 dir entries. 144 is max for a standard D64/D71 disk
+-        if (d64->sector_count >= 40)
++        if (d64->sector_count >=
++            (d64->image->type == D64_TYPE_DNP ? DNP_DIR_SECTORS : 40))
+         {
+             wrn("Directory too big or there is a recursive link");
+             return NULL;
+@@ -363,6 +421,12 @@ static void d64_open_read(D64 *d64, D64_TS ts)
+ 
+ static void d64_open_dir_read(D64 *d64)
+ {
++    if (d64->image->type == D64_TYPE_DNP)
++    {
++        d64_open_read(d64, d64->image->header.current);
++        return;
++    }
++
+     D64_TS ts = {D64_TRACK_DIR, D64_SECTOR_HEADER};
+     if (d64->image->type == D64_TYPE_D81)
+     {
+@@ -598,7 +662,8 @@ static void d64_deallocate_file(D64 *d64, D64_DIR_ENTRY *entry)
+ 
+ static bool d64_delete_file(D64 *d64, D64_DIR_ENTRY *entry)
+ {
+-    if ((entry->type & 7) >= D64_FILE_REL)  // REL files are not supported yet
++    if ((entry->type & 7) >= D64_FILE_REL ||    // REL files are not supported yet
++        d64->image->type == D64_TYPE_DNP)
+     {
+         return false;
+     }
+@@ -822,6 +887,11 @@ static bool d64_is_valid_dos_version(D64 *d64)
+ {
+     u8 version = d64->image->d64_header.dos_version;
+ 
++    if (d64->image->type == D64_TYPE_DNP)
++    {
++        return false;       // read only
++    }
++
+     if (d64->image->type == D64_TYPE_D81)
+     {
+         return !version || version == D81_DOS_VERSION;
+@@ -970,8 +1040,34 @@ static void d64_init(D64_IMAGE *image, D64 *d64)
+     d64->sector.next.track = 0;
+ }
+ 
++static bool dnp_is_filename(const char *filename)
++{
++    u8 extension;
++    u8 length = get_filename_length(filename, &extension);
++    return length - extension >= 4 &&
++           compare_extension((char *)filename + extension + 1, "DNP");
++}
++
+ static bool d64_open(D64_IMAGE *image, const char *filename)
+ {
++    if (dnp_is_filename(filename))
++    {
++        if (!file_open(&image->file, filename, FA_READ))
++        {
++            return false;
++        }
++
++        image->type = D64_TYPE_DNP;
++        if (!dnp_size_valid(f_size(&image->file)) || !d64_read_header(image))
++        {
++            image->type = D64_TYPE_UNKNOWN;
++            file_close(&image->file);
++            return false;
++        }
++
++        return true;
++    }
++
+     if (!file_open(&image->file, filename, FA_READ|FA_WRITE) &&
+         !file_open(&image->file, filename, FA_READ))
+     {
+diff --git a/firmware/d64.h b/firmware/d64.h
+index 96e0663..c22070c 100644
+--- a/firmware/d64.h
++++ b/firmware/d64.h
+@@ -37,6 +37,12 @@
+ #define D81_TRACK_DIR       40
+ #define D81_SECTOR_DIR      3
+ 
++#define DNP_DOS_VERSION     0x48
++#define DNP_TRACK_ROOT      1       // header of the root directory
++#define DNP_SECTOR_ROOT     1
++#define DNP_PARENT          32      // header of the parent directory, in data[]
++#define DNP_DIR_SECTORS     255     // 2040 entries
++
+ #define D64_SECTOR_DATA_LEN 254
+ #define D64_SECTOR_LEN      256
+ 
+@@ -57,9 +63,17 @@ typedef enum
+   D64_TYPE_UNKNOWN = 0,
+   D64_TYPE_D64,
+   D64_TYPE_D71,
+-  D64_TYPE_D81
++  D64_TYPE_D81,
++  D64_TYPE_DNP      // CMD native partition, read only (T80 modification)
+ } D64_TYPE;
+ 
++// A DNP has 1 to 255 tracks of 256 sectors. A D64 with 40 tracks has the size of a
++// DNP with 3 tracks, so the extension decides.
++static inline bool dnp_size_valid(FSIZE_t imgsize)
++{
++    return imgsize && (imgsize & 0xffff) == 0 && (imgsize >> 16) <= 255;
++}
++
+ static u8 d64_get_type(FSIZE_t imgsize)
+ {
+     switch (imgsize)
+@@ -197,6 +211,7 @@ typedef struct
+ {
+     FIL file;
+     u8 type;            // D64_TYPE
++                        // header is that of the current directory in a DNP
+ 
+     union               // Cached header/BAM sectors
+     {
+@@ -237,7 +252,7 @@ typedef struct
+     u8 data_len;
+     u8 data_ptr;
+ 
+-    u8 sector_count;
++    u16 sector_count;   // a file on a D81 can have more than 255 blocks
+ 
+     D64_FILE_CREATE file;
+ } D64;
+diff --git a/firmware/disk_drive.c b/firmware/disk_drive.c
+index 5bde30c..422f12e 100644
+--- a/firmware/disk_drive.c
++++ b/firmware/disk_drive.c
+@@ -162,6 +162,11 @@ static bool disk_filename_match(D64_DIR_ENTRY *entry, const char *filename)
+     return found;
+ }
+ 
++static inline bool disk_read_only(DISK_CHANNEL *channel)
++{
++    return cfg_file.img.mode && channel->d64.image->type == D64_TYPE_DNP;
++}
++
+ static bool disk_is_file_type(D64_DIR_ENTRY *entry, u8 file_type)
+ {
+     if (cfg_file.img.mode)
+@@ -702,6 +707,12 @@ static u8 disk_handle_save(DISK_CHANNEL *channel)
+         return CMD_NO_DRIVE;    // Try serial device (if any)
+     }
+ 
++    if (disk_read_only(channel))
++    {
++        disk_last_error = DISK_STATUS_PROTECTED;
++        return CMD_DISK_ERROR;
++    }
++
+     D64_DIR_ENTRY *existing = disk_find_file(channel, parsed.name, 0);
+     if ((existing && (!parsed.overwrite ||
+                       !disk_is_file_type(existing, parsed.type))) ||
+@@ -739,6 +750,10 @@ static u32 disk_write_status(DISK_CHANNEL *channel, u8 status, u8 track, u8 sect
+             status_text = "FILE NOT FOUND";
+             break;
+ 
++        case DISK_STATUS_PROTECTED:
++            status_text = "WRITE PROTECT ON";
++            break;
++
+         case DISK_STATUS_EXISTS:
+             status_text = "FILE EXISTS";
+             break;
+@@ -812,6 +827,10 @@ static bool disk_handle_command(DISK_CHANNEL *channel, char *filename)
+     {
+         status = DISK_STATUS_UNSUPPORTED;
+     }
++    else if (filename[0] == 'S' && disk_read_only(channel))
++    {
++        status = DISK_STATUS_PROTECTED;
++    }
+     else if (filename[0] == 'S')    // Scratch command
+     {
+         // Scan for drive number and start of filename
+@@ -898,8 +917,10 @@ static bool disk_handle_command(DISK_CHANNEL *channel, char *filename)
+ 
+         u8 channel_no = disk_parse_number(&filename, 2);
+         u8 drive = disk_parse_number(&filename, 1);
+-        track = disk_parse_number(&filename, 2);
+-        sector = disk_parse_number(&filename, 2);
++        // A DNP has up to 255 tracks and sectors 0 to 255
++        u8 digits = disk_read_only(channel) ? 3 : 2;
++        track = disk_parse_number(&filename, digits);
++        sector = disk_parse_number(&filename, digits);
+ 
+         if (drive)
+         {
+@@ -916,6 +937,10 @@ static bool disk_handle_command(DISK_CHANNEL *channel, char *filename)
+                 d64_read_sector(&buf_channel->d64, buf_channel->buf, ts);
+                 buf_channel->buf_ptr = 0;
+             }
++            else if (disk_read_only(channel))
++            {
++                status = DISK_STATUS_PROTECTED;
++            }
+             else
+             {
+                 c64_send_command(CMD_WAIT_SYNC);
+@@ -993,6 +1018,12 @@ static u8 disk_handle_open_dir(DISK_CHANNEL *channel)
+ 
+ static u8 disk_handle_open_write(DISK_CHANNEL *channel, PARSED_FILENAME *parsed)
+ {
++    if (disk_read_only(channel))
++    {
++        disk_last_error = DISK_STATUS_PROTECTED;
++        return CMD_NONE;
++    }
++
+     D64_DIR_ENTRY *existing = disk_find_file(channel, parsed->name, 0);
+     if ((existing && (!parsed->overwrite ||
+                       !disk_is_file_type(existing, parsed->type))) ||
+diff --git a/firmware/disk_drive.h b/firmware/disk_drive.h
+index 03b3212..aafced3 100644
+--- a/firmware/disk_drive.h
++++ b/firmware/disk_drive.h
+@@ -27,6 +27,7 @@ typedef enum
+ {
+     DISK_STATUS_OK          = 00,
+     DISK_STATUS_SCRATCHED   = 01,
++    DISK_STATUS_PROTECTED   = 26,
+     DISK_STATUS_NOT_FOUND   = 62,
+     DISK_STATUS_EXISTS      = 63,
+     DISK_STATUS_INIT        = 73,
+diff --git a/firmware/file_types.c b/firmware/file_types.c
+index 7236b91..820d266 100644
+--- a/firmware/file_types.c
++++ b/firmware/file_types.c
+@@ -136,6 +136,13 @@ static u8 get_file_type(FILINFO *info)
+                 return FILE_D64;
+             }
+         }
++        else if (compare_extension(filename, "DNP"))
++        {
++            if (dnp_size_valid(info->fsize))
++            {
++                return FILE_D64;
++            }
++        }
+         else if (compare_extension(filename, "ROM") ||
+                  compare_extension(filename, "BIN"))
+         {
+diff --git a/firmware/file_types.h b/firmware/file_types.h
+index 6bc0b61..a0dcd06 100644
+--- a/firmware/file_types.h
++++ b/firmware/file_types.h
+@@ -276,7 +276,8 @@ typedef struct
+     u8 signature[5];    // CFG_SIGNATURE
+     s8 phi2_offset;
+     u16 flags;          // CFG_FLAGS
+-    u32 reserved;       // Should be 0
++    u16 dnp_dir;        // Directory in a DNP, track * 256 + sector. 0 is the root
++    u16 reserved;       // Should be 0
+     u8 boot_type;       // CFG_BOOT_TYPE
+ 
+     union
+diff --git a/firmware/fs_drive.c b/firmware/fs_drive.c
+index a6674e7..6cb89b6 100644
+--- a/firmware/fs_drive.c
++++ b/firmware/fs_drive.c
+@@ -219,8 +219,37 @@ static bool fs_dir_change(const char *path)
+     return false;
+ }
+ 
++static bool disk_filename_match(D64_DIR_ENTRY *entry, const char *filename);
++
++// Directories inside a mounted DNP. False: look on the SD card instead
++T80_FLASH static bool dnp_change(D64 *d64, const char *filename)
++{
++    if (*filename == '_')
++    {
++        return !dnp_in_root(d64->image) && dnp_enter(d64->image, dnp_parent(d64->image));
++    }
++
++    D64_DIR_ENTRY *entry;
++    d64_rewind_dir(d64);
++    while ((entry = d64_read_dir(d64)))
++    {
++        if (d64_is_file_type(entry, D64_FILE_DIR) && disk_filename_match(entry, filename))
++        {
++            return dnp_enter(d64->image, entry->start);
++        }
++    }
++
++    return false;
++}
++
+ static bool fs_change(DISK_CHANNEL *channel, const char *filename)
+ {
++    if (cfg_file.img.mode && channel->d64.image->type == D64_TYPE_DNP &&
++        dnp_change(&channel->d64, filename))
++    {
++        return true;
++    }
++
+     if (*filename == '_')
+     {
+         return fs_dir_up();
+diff --git a/firmware/loader.c b/firmware/loader.c
+index 27a530c..6b7c551 100644
+--- a/firmware/loader.c
++++ b/firmware/loader.c
+@@ -1063,14 +1063,16 @@ static bool c64_set_mode(void)
+ 
+         case CFG_BASIC_C128:
+         {
++            // T80 modification: native C128 UART mode, with function ROM if present
+             if (reu_enabled())
+             {
+-                c64_reu_mode();
++                t80_reu_init(t80_load_rom());
++                C64_INSTALL_HANDLER(t80reu_handler);
++                C64_CRT_CONTROL(STATUS_LED_ON|CRT_PORT_NONE);
+                 c64_enable();
+             }
+             else
+             {
+-                // T80 modification: native C128 UART mode, with function ROM if present
+                 if (t80_load_rom())
+                 {
+                     C64_INSTALL_HANDLER(t80rom_handler);
+@@ -1128,7 +1130,7 @@ static void autoload_reu(void)
+     load_cfg();
+ 
+     // T80 modification: saved below, so that a reset stays in this mode
+-    if (power_on_reset && !reu_enabled() && w80_default_f6())
++    if (power_on_reset && w80_default_f6())
+     {
+         cfg_file.boot_type = CFG_BASIC_C128;
+     }
+diff --git a/firmware/main.c b/firmware/main.c
+index a40f1f4..16771af 100644
+--- a/firmware/main.c
++++ b/firmware/main.c
+@@ -87,8 +87,8 @@ int main(void)
+         restart_to_menu();
+     }
+ 
+-    // T80 modification: F6 with REU off owns J3.
+-    if (cfg_file.boot_type == CFG_BASIC_C128 && !reu_enabled())
++    // T80 modification: F6 owns J3, with and without the REU.
++    if (cfg_file.boot_type == CFG_BASIC_C128)
+     {
+         t80_start_check = t80_start_check_file;
+         t80_start = t80_start_file;
+diff --git a/firmware/menu_d64.c b/firmware/menu_d64.c
+index 0f777f1..1cda41b 100644
+--- a/firmware/menu_d64.c
++++ b/firmware/menu_d64.c
+@@ -240,8 +240,27 @@ static u8 d64_dir(D64_STATE *state)
+     return CMD_READ_DIR;
+ }
+ 
++// Another directory of a DNP, saved with the selection
++static bool dnp_change_dir(D64_IMAGE *image, D64_TS ts)
++{
++    if (!dnp_enter(image, ts))
++    {
++        return false;
++    }
++
++    cfg_file.dnp_dir = dnp_in_root(image) ? 0 : (ts.track << 8) | ts.sector;
++    return true;
++}
++
+ static u8 d64_dir_up(D64_STATE *state, bool root)
+ {
++    if (!root && state->image.type == D64_TYPE_DNP && !dnp_in_root(&state->image) &&
++        dnp_change_dir(&state->image, dnp_parent(&state->image)))
++    {
++        cfg_file.img.element = 0;
++        return d64_dir(state);
++    }
++
+     cfg_file.img.element = ELEMENT_NOT_SELECTED;    // Do not auto open D64 again
+     d64_close(&state->image);
+ 
+@@ -316,6 +335,58 @@ static D64_DIR_ENTRY *d64_find_element(D64_STATE *state, u16 element)
+     return entry;
+ }
+ 
++// What differs in a DNP: directories, read only, and most programs are for the C128.
++// CMD_NONE if there is nothing special. The name is in scratch_buf.
++T80_FLASH static u8 dnp_select(D64_STATE *state, u8 flags, u8 element_no,
++                               D64_DIR_ENTRY *entry)
++{
++    if (d64_is_file_type(entry, D64_FILE_DIR))
++    {
++        if (flags & SELECT_FLAG_OPTIONS)
++        {
++            return handle_file_options(scratch_buf, FILE_DIR, element_no);
++        }
++
++        if (!dnp_change_dir(&state->image, entry->start))
++        {
++            return handle_unsupported(scratch_buf);
++        }
++
++        if (flags & SELECT_FLAG_MOUNT)
++        {
++            cfg_file.img.element = ELEMENT_NOT_SELECTED;
++            cfg_file.img.mode = DISK_MODE_D64;
++            cfg_file.boot_type = CFG_DISK;
++            d64_close(&state->image);
++            return CMD_WAIT_SYNC;
++        }
++
++        cfg_file.img.element = 0;
++        return d64_dir(state);
++    }
++
++    if (flags & SELECT_FLAG_DELETE)
++    {
++        return handle_unsupported_ex("Read only", "DNP images cannot be changed",
++                                     scratch_buf);
++    }
++
++    if (!(flags & (SELECT_FLAG_OPTIONS|SELECT_FLAG_ACCEPT|SELECT_FLAG_MOUNT)) &&
++        d64_is_valid_prg(entry))
++    {
++        D64_TS start = entry->start;
++        D64_SECTOR *first = &state->image.bam;      // not used by a DNP otherwise
++        if (d64_read_from(&state->image, first, start) &&
++            first->data[0] == 0x01 && first->data[1] == 0x1c)
++        {
++            return handle_unsupported_warning("This is a C128 program, but it would "
++                "start in C64 mode", scratch_buf, element_no);
++        }
++    }
++
++    return CMD_NONE;
++}
++
+ static u8 d64_select(D64_STATE *state, u8 flags, u8 element_no)
+ {
+     u16 element = element_no + state->page * MAX_ELEMENTS_PAGE;
+@@ -365,6 +436,15 @@ static u8 d64_select(D64_STATE *state, u8 flags, u8 element_no)
+ 
+     d64_sanitize_filename(scratch_buf, entry);
+ 
++    if (state->image.type == D64_TYPE_DNP)
++    {
++        u8 cmd = dnp_select(state, flags, element_no, entry);
++        if (cmd != CMD_NONE)
++        {
++            return cmd;
++        }
++    }
++
+     if (flags & SELECT_FLAG_OPTIONS)
+     {
+         return handle_file_options(scratch_buf, FILE_D64_PRG, element_no);
+@@ -402,6 +482,21 @@ static D64_STATE * d64_open_image(const char *filename)
+     }
+     d64_state.d64.image = &d64_state.image;
+ 
++    if (d64_state.image.type != D64_TYPE_DNP)
++    {
++        cfg_file.dnp_dir = 0;
++    }
++    else if (cfg_file.dnp_dir)
++    {
++        D64_TS ts = {cfg_file.dnp_dir >> 8, (u8)cfg_file.dnp_dir};
++        if (!dnp_enter(&d64_state.image, ts))
++        {
++            // The image was replaced, the element number means nothing now
++            cfg_file.dnp_dir = 0;
++            cfg_file.img.element = 0;
++        }
++    }
++
+     return &d64_state;
+ }
+ 
+diff --git a/firmware/menu_sd.c b/firmware/menu_sd.c
+index 91571a8..4f78b45 100644
+--- a/firmware/menu_sd.c
++++ b/firmware/menu_sd.c
+@@ -840,6 +840,7 @@ static u8 sd_handle_select(SD_STATE *state, u8 flags, u8 element)
+ 
+     cfg_file.boot_type = CFG_NONE;
+     cfg_file.img.element = ELEMENT_NOT_SELECTED;    // don't auto open T64/D64
++    cfg_file.dnp_dir = 0;
+     cfg_file.file[0] = 0;
+ 
+     if (!state->in_root && state->page_no == 0)
+diff --git a/firmware/t80start.h b/firmware/t80start.h
+index f363c27..36fd0a0 100644
+--- a/firmware/t80start.h
++++ b/firmware/t80start.h
+@@ -44,6 +44,7 @@ T80_FLASH static bool t80_start_select(const char *path, CFG_FILE *cfg)
+         strcpy(cfg->path, "/");
+     }
+     strcpy(cfg->file, name);
++    cfg->dnp_dir = 0;
+ 
+     switch (get_file_type(&info))
+     {

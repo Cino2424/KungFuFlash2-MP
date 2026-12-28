@@ -1,0 +1,1 @@
+Hierher kommt für jedes Spiel eine Regelklasse, siehe sdk/ANLEITUNG.md.

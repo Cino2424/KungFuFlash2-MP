@@ -1,0 +1,863 @@
+diff --git a/firmware/cartridges/t80sd.h b/firmware/cartridges/t80sd.h
+index a922387..cee66f7 100644
+--- a/firmware/cartridges/t80sd.h
++++ b/firmware/cartridges/t80sd.h
+@@ -16,8 +16,9 @@ static u16 sd80_index;
+      9 block            256 bytes at block * 256, zeros after the end of the file
+      10                 root directory
+      11 with $4B46      start the file opened with 8 like the menu does. The C128
+-                        gets a reset. Status 2 if the file cannot be started. */
+-#define SD80_LAST 11
++                        gets a reset. Status 2 if the file cannot be started.
++     16 to 23           the KFF2 as a disk drive, see t80drive.h */
++#define SD80_LAST 23
+ #define SD80_START 0x4b46
+ /* The 64 KB of ITCM are full. This code runs in the main loop while the bus handler
+    has priority, so it can stay in flash. Not for anything the ISR calls. */
+@@ -27,6 +28,12 @@ static u16 sd80_index;
+ #define T80_FLASH
+ #endif
+ static bool sd80_all,sd80_plain;
++// What the C128 wrote to $DE0D since the last command or write to $DE0C
++static u8 v80_name[256];
++static volatile u8 v80_len;
++// In t80drive.h, behind the drive of the C64 mode
++static u8 (*v80_run)(u8 cmd,u16 arg,u8 *answer,const u8 *name,u8 len);
++static void (*v80_release)(u32 cluster);
+ // In t80start.h, behind the loader. main.c sets both before t80_loop runs.
+ static bool (*t80_start_check)(const char *path);
+ static bool (*t80_start)(const char *path);
+@@ -86,6 +93,7 @@ T80_FLASH static u8 sd80_run(u8 cmd,u16 arg)
+         return 1;
+     }
+     if(cmd==11)return arg==SD80_START&&sd80_plain&&sd80_start()?1:2;
++    if(cmd>=16)return v80_run?v80_run(cmd,arg,b,v80_name,v80_len):2;
+     memset(b,0,256);
+     if(cmd==9){
+         FSIZE_t offset=(FSIZE_t)arg*256u;
+diff --git a/firmware/cartridges/t80web.h b/firmware/cartridges/t80web.h
+index f977f11..3f70f8b 100644
+--- a/firmware/cartridges/t80web.h
++++ b/firmware/cartridges/t80web.h
+@@ -168,14 +168,17 @@ static u8 w80_verify(void)
+    unless it is this one, known by its first cluster. Only between transfers, uses w80_file. */
+ static void w80_release(const char *path)
+ {
+-    if (sd80_opened) {
++    if (sd80_opened || v80_release) {
+         FRESULT r=f_open(&w80_file,path,FA_READ);
+         bool other=r==FR_NO_FILE;       // nothing there yet, or a directory
++        u32 cluster=0;
+         if (r==FR_OK) {
+-            other=w80_file.obj.sclust!=sd80_image.obj.sclust;
++            cluster=w80_file.obj.sclust;
++            other=cluster!=sd80_image.obj.sclust;
+             f_close(&w80_file);
+         }
+-        if (other) return;
++        if (v80_release && (cluster || (r!=FR_OK && !other))) v80_release(cluster);
++        if (sd80_opened && other) return;
+     }
+     sd80_close();
+ }
+diff --git a/firmware/cartridges/term80.c b/firmware/cartridges/term80.c
+index 9acec64..408ed5b 100644
+--- a/firmware/cartridges/term80.c
++++ b/firmware/cartridges/term80.c
+@@ -57,6 +57,11 @@ FORCE_INLINE void t80_write_handler(u32 control,u32 addr,u32 data)
+         }
+         return;
+     }
++    if ((addr&255)==13 && sd80_status!=128) {
++        u8 len=v80_len;
++        v80_name[len]=data; v80_len=len+1;
++    }
++    if ((addr&255)==12 && sd80_status!=128) v80_len=0;
+     if ((addr&255)==14 && sd80_status!=128) sd80_lo=data;
+     if ((addr&255)==15 && sd80_status!=128) sd80_hi=data;
+     if ((addr&255)==11 && sd80_status!=128 && data>=1 && data<=SD80_LAST) {
+@@ -171,7 +176,7 @@ static void t80_loop(void)
+     for (;;) {
+         if(sd80_cmd){
+             u8 result=sd80_run(sd80_cmd,((u16)sd80_hi<<8)|sd80_lo);
+-            sd80_pos=0;sd80_cmd=0;
++            sd80_pos=0;sd80_cmd=0;v80_len=0;
+             COMPILER_BARRIER();
+             sd80_status=result;
+         }
+diff --git a/firmware/disk_drive.c b/firmware/disk_drive.c
+index 422f12e..b95c5e8 100644
+--- a/firmware/disk_drive.c
++++ b/firmware/disk_drive.c
+@@ -488,7 +488,7 @@ static D64_DIR_ENTRY * disk_find_file(DISK_CHANNEL *channel,
+             continue;
+         }
+ 
+-        if (disk_filename_match(entry, filename))
++        if (disk_filename_match(entry, filename) || fs_long_match(filename))
+         {
+             return entry;
+         }
+@@ -619,13 +619,32 @@ static void disk_send_data(u8 *buf)
+     }
+ }
+ 
+-static void disk_close_channel(DISK_CHANNEL *channel)
++// T80 modification: with disk_native the C128 does not run the launcher, and the bus
++// handler does not have to stop for writing to the card
++static void disk_write_begin(u8 *temp)
+ {
+-    if (channel->buf_mode == DISK_BUF_SAVE)
++    if (!disk_native)
+     {
+         c64_send_command(CMD_WAIT_SYNC);
+         c64_interface(false);
+-        disk_receive_data(channel->buf2);   // Save temp data
++        disk_receive_data(temp);    // Save temp data
++    }
++}
++
++static void disk_write_end(u8 *temp)
++{
++    if (!disk_native)
++    {
++        disk_send_data(temp);       // Send temp data back
++        c64_interface_sync();
++    }
++}
++
++static void disk_close_channel(DISK_CHANNEL *channel)
++{
++    if (channel->buf_mode == DISK_BUF_SAVE)
++    {
++        disk_write_begin(channel->buf2);
+ 
+         if (channel->buf_ptr)
+         {
+@@ -634,8 +653,7 @@ static void disk_close_channel(DISK_CHANNEL *channel)
+ 
+         disk_write_finalize(channel);
+ 
+-        disk_send_data(channel->buf2);   // Send temp data back
+-        c64_interface_sync();
++        disk_write_end(channel->buf2);
+     }
+ 
+     channel->buf_mode = DISK_BUF_USE;
+@@ -808,7 +826,7 @@ static u8 disk_parse_number(char **ptr, u8 max_digits)
+     return result;
+ }
+ 
+-static bool disk_handle_command(DISK_CHANNEL *channel, char *filename)
++T80_FLASH static bool disk_handle_command(DISK_CHANNEL *channel, char *filename)
+ {
+     u8 status = DISK_STATUS_OK;
+     u8 track = 0, sector = 0;
+@@ -851,9 +869,7 @@ static bool disk_handle_command(DISK_CHANNEL *channel, char *filename)
+             filename++;
+         }
+ 
+-        c64_send_command(CMD_WAIT_SYNC);
+-        c64_interface(false);
+-        disk_receive_data(channel->buf);   // Save temp data
++        disk_write_begin(channel->buf);
+ 
+         disk_rewind_dir(channel);
+ 
+@@ -868,8 +884,7 @@ static bool disk_handle_command(DISK_CHANNEL *channel, char *filename)
+             }
+         }
+ 
+-        disk_send_data(channel->buf);  // Send temp data back
+-        c64_interface_sync();
++        disk_write_end(channel->buf);
+ 
+         status = DISK_STATUS_SCRATCHED;
+     }
+@@ -943,14 +958,11 @@ static bool disk_handle_command(DISK_CHANNEL *channel, char *filename)
+             }
+             else
+             {
+-                c64_send_command(CMD_WAIT_SYNC);
+-                c64_interface(false);
+-                disk_receive_data(channel->buf);    // Save temp data
++                disk_write_begin(channel->buf);
+ 
+                 d64_write_sector(&buf_channel->d64, buf_channel->buf, ts);
+ 
+-                disk_send_data(channel->buf);   // Send temp data back
+-                c64_interface_sync();
++                disk_write_end(channel->buf);
+             }
+         }
+         else
+@@ -1034,9 +1046,7 @@ static u8 disk_handle_open_write(DISK_CHANNEL *channel, PARSED_FILENAME *parsed)
+     }
+ 
+     disk_last_error = DISK_STATUS_OK;
+-    c64_send_command(CMD_WAIT_SYNC);
+-    c64_interface(false);
+-    disk_receive_data(channel->buf);    // Save temp data
++    disk_write_begin(channel->buf);
+ 
+     u8 cmd;
+     if (disk_create_file(channel, parsed->name, parsed->type, existing))
+@@ -1051,8 +1061,7 @@ static u8 disk_handle_open_write(DISK_CHANNEL *channel, PARSED_FILENAME *parsed)
+         cmd = CMD_DISK_ERROR;
+     }
+ 
+-    disk_send_data(channel->buf);   // Send temp data back
+-    c64_interface_sync();
++    disk_write_end(channel->buf);
+ 
+     return cmd;
+ }
+@@ -1214,15 +1223,8 @@ static u8 disk_handle_unlisten(DISK_CHANNEL *channel)
+     return CMD_NONE;
+ }
+ 
+-static u8 disk_handle_receive_byte(DISK_CHANNEL *channel)
++static u8 disk_write_byte(DISK_CHANNEL *channel, u8 data)
+ {
+-    if (!channel)
+-    {
+-        return CMD_DISK_ERROR;
+-    }
+-
+-    u8 data = c64_receive_byte();
+-
+     if (channel->number == 15)
+     {
+         channel->buf2[channel->buf2_ptr++] = data;
+@@ -1242,20 +1244,27 @@ static u8 disk_handle_receive_byte(DISK_CHANNEL *channel)
+ 
+         if (channel->buf_mode == DISK_BUF_SAVE)
+         {
+-            c64_send_command(CMD_WAIT_SYNC);
+-            c64_interface(false);
+-            disk_receive_data(channel->buf2);   // Save temp data
++            disk_write_begin(channel->buf2);
+ 
+             disk_write_data(channel, channel->buf, sizeof(channel->buf));
+ 
+-            disk_send_data(channel->buf2);  // Send temp data back
+-            c64_interface_sync();
++            disk_write_end(channel->buf2);
+         }
+     }
+ 
+     return CMD_NONE;
+ }
+ 
++static u8 disk_handle_receive_byte(DISK_CHANNEL *channel)
++{
++    if (!channel)
++    {
++        return CMD_DISK_ERROR;
++    }
++
++    return disk_write_byte(channel, c64_receive_byte());
++}
++
+ static bool disk_swap(D64_IMAGE *image, u32 mode)
+ {
+     if (cfg_file.img.mode)
+diff --git a/firmware/disk_drive.h b/firmware/disk_drive.h
+index aafced3..8c2f1a5 100644
+--- a/firmware/disk_drive.h
++++ b/firmware/disk_drive.h
+@@ -23,6 +23,13 @@ static const u16 dir_link_addr = 0x0101;
+ 
+ static u8 disk_last_error;
+ 
++// T80 modification: a C128 program was chosen in the menu, only for the start that
++// follows. cfg_file tells which one, see t80drive.h
++static bool t80_autorun;
++
++// The F6 mode uses the drive, not the launcher
++static bool disk_native;
++
+ typedef enum
+ {
+     DISK_STATUS_OK          = 00,
+diff --git a/firmware/fs_drive.c b/firmware/fs_drive.c
+index 6cb89b6..3074634 100644
+--- a/firmware/fs_drive.c
++++ b/firmware/fs_drive.c
+@@ -88,6 +88,62 @@ static u16 fs_calc_blocks(FSIZE_t size)
+     return fs_truncate_blocks(blocks);
+ }
+ 
++// T80 modification: C128 programs know their files by the names on the disk. In the F6
++// mode DATEN.PRG on the card is DATEN of the type PRG, and also found by its full name.
++static char fs_long_name[256];      // of the last entry read
++
++T80_FLASH static u8 fs_extension_type(const char *filename, u32 *length)
++{
++    *length = strlen(filename);
++    if (*length > 4 && filename[*length - 4] == '.')
++    {
++        const char *extension = filename + *length - 3;
++        u8 type = compare_extension((char *)extension, "PRG") ? D64_FILE_PRG :
++                  compare_extension((char *)extension, "SEQ") ? D64_FILE_SEQ :
++                  compare_extension((char *)extension, "USR") ? D64_FILE_USR : 0;
++        if (type)
++        {
++            *length -= 4;
++            return type;
++        }
++    }
++    return 0;
++}
++
++T80_FLASH static void fs_native_entry(D64_DIR_ENTRY *entry, const char *filename)
++{
++    strcpy(fs_long_name, filename);
++
++    u32 length;
++    u8 type = entry->blocks ? fs_extension_type(filename, &length) : 0;
++    if (type)
++    {
++        entry->type = type | D64_FILE_NO_SPLAT;
++    }
++
++    char name[17];
++    u32 i;
++    for (i=0; i<16 && filename[i] && (!type || i<length); i++)
++    {
++        name[i] = ff_wtoupper(filename[i]);
++    }
++    name[i] = 0;
++    d64_pad_filename(entry->filename, name);
++    entry->ignored[0] = 0;
++}
++
++T80_FLASH static bool fs_long_match(const char *filename)
++{
++    if (!disk_native || cfg_file.img.mode)
++    {
++        return false;
++    }
++
++    u32 i;
++    for (i=0; filename[i] && ff_wtoupper(fs_long_name[i]) == (u8)filename[i]; i++);
++    return i && !filename[i] && !fs_long_name[i];
++}
++
+ static D64_DIR_ENTRY * fs_read_dir(DISK_CHANNEL *channel)
+ {
+     FILINFO file_info;
+@@ -110,6 +166,12 @@ static D64_DIR_ENTRY * fs_read_dir(DISK_CHANNEL *channel)
+         entry->blocks = fs_calc_blocks(file_info.fsize);
+     }
+ 
++    if (disk_native)
++    {
++        fs_native_entry(entry, file_info.fname);
++        return entry;
++    }
++
+     const char *filename = basic_get_filename(&file_info);
+     d64_pad_filename(entry->filename, filename);
+     entry->ignored[0] = 0;  // null terminate filename
+@@ -125,6 +187,11 @@ static u16 fs_get_blocks_free(void)
+ 
+ static char * fs_get_filename(D64_DIR_ENTRY *entry)
+ {
++    if (disk_native)
++    {
++        return fs_long_name;
++    }
++
+     char *ptr = entry->filename;
+     while (*ptr)
+     {
+@@ -170,6 +237,17 @@ static bool fs_create_file(DISK_CHANNEL *channel, const char *filename,
+         mode = FA_WRITE|FA_CREATE_ALWAYS;
+         filename = fs_get_filename(existing_file);
+     }
++    else if (disk_native)
++    {
++        u32 length;
++        if (!fs_extension_type(filename, &length) && length < sizeof(fs_long_name) - 5)
++        {
++            const char *extension = file_type == D64_FILE_SEQ ? "SEQ" :
++                                    file_type == D64_FILE_USR ? "USR" : "PRG";
++            sprint(fs_long_name, "%s.%s", filename, extension);
++            filename = fs_long_name;
++        }
++    }
+ 
+     return file_open(&channel->file, filename, mode);
+ }
+diff --git a/firmware/main.c b/firmware/main.c
+index 16771af..275a43a 100644
+--- a/firmware/main.c
++++ b/firmware/main.c
+@@ -39,6 +39,7 @@
+ #include "menu.c"
+ #include "disk_drive.c"
+ #include "eapi.c"
++#include "t80drive.h"
+ #include "t80start.h"
+ #include "diagnostic.c"
+ 
+@@ -92,6 +93,8 @@ int main(void)
+     {
+         t80_start_check = t80_start_check_file;
+         t80_start = t80_start_file;
++        v80_run = v80_run_command;
++        v80_release = v80_release_file;
+         t80_loop();
+     }
+ 
+diff --git a/firmware/menu_d64.c b/firmware/menu_d64.c
+index 1cda41b..492c16d 100644
+--- a/firmware/menu_d64.c
++++ b/firmware/menu_d64.c
+@@ -335,6 +335,15 @@ static D64_DIR_ENTRY *d64_find_element(D64_STATE *state, u16 element)
+     return entry;
+ }
+ 
++// T80 modification: BASIC 7 programs start in the C128 mode
++T80_FLASH static bool d64_is_c128_prg(D64_STATE *state, D64_DIR_ENTRY *entry)
++{
++    D64_SECTOR first;
++    return entry && d64_is_valid_prg(entry) &&
++           d64_read_from(&state->image, &first, entry->start) &&
++           first.data[0] == 0x01 && first.data[1] == 0x1c;
++}
++
+ // What differs in a DNP: directories, read only, and most programs are for the C128.
+ // CMD_NONE if there is nothing special. The name is in scratch_buf.
+ T80_FLASH static u8 dnp_select(D64_STATE *state, u8 flags, u8 element_no,
+@@ -374,13 +383,10 @@ T80_FLASH static u8 dnp_select(D64_STATE *state, u8 flags, u8 element_no,
+     if (!(flags & (SELECT_FLAG_OPTIONS|SELECT_FLAG_ACCEPT|SELECT_FLAG_MOUNT)) &&
+         d64_is_valid_prg(entry))
+     {
+-        D64_TS start = entry->start;
+-        D64_SECTOR *first = &state->image.bam;      // not used by a DNP otherwise
+-        if (d64_read_from(&state->image, first, start) &&
+-            first->data[0] == 0x01 && first->data[1] == 0x1c)
++        if (!(flags & SELECT_FLAG_C128) && d64_is_c128_prg(state, entry))
+         {
+-            return handle_unsupported_warning("This is a C128 program, but it would "
+-                "start in C64 mode", scratch_buf, element_no);
++            return handle_unsupported_warning("This is a C128 program and will not "
++                "run on a C64", scratch_buf, element_no);
+         }
+     }
+ 
+@@ -413,10 +419,12 @@ static u8 d64_select(D64_STATE *state, u8 flags, u8 element_no)
+ 
+         if (!(flags & SELECT_FLAG_MOUNT))
+         {
++            bool c128 = (flags & SELECT_FLAG_C128) &&
++                        d64_is_c128_prg(state, d64_find_element(state, element));
+             cfg_file.img.mode = DISK_MODE_D64;
+             cfg_file.boot_type = CFG_DISK;
+             d64_close(&state->image);
+-            return CMD_WAIT_SYNC;
++            return c128 ? t80_run_c128(DISK_MODE_D64) : CMD_WAIT_SYNC;
+         }
+     }
+ 
+@@ -462,10 +470,11 @@ static u8 d64_select(D64_STATE *state, u8 flags, u8 element_no)
+ 
+     if (!(flags & SELECT_FLAG_MOUNT))
+     {
++        bool c128 = (flags & SELECT_FLAG_C128) && d64_is_c128_prg(state, entry);
+         cfg_file.img.mode = DISK_MODE_D64;
+         cfg_file.boot_type = CFG_DISK;
+         d64_close(&state->image);
+-        return CMD_WAIT_SYNC;
++        return c128 ? t80_run_c128(DISK_MODE_D64) : CMD_WAIT_SYNC;
+     }
+ 
+     cfg_file.img.mode = PRG_MODE_D64;
+@@ -500,6 +509,19 @@ static D64_STATE * d64_open_image(const char *filename)
+     return &d64_state;
+ }
+ 
++T80_FLASH static bool d64_starts_c128(const char *filename)
++{
++    D64_STATE *state = d64_open_image(filename);
++    if (!state)
++    {
++        return false;
++    }
++
++    bool found = d64_is_c128_prg(state, d64_find_element(state, ELEMENT_NOT_SELECTED));
++    d64_close(&state->image);
++    return found;
++}
++
+ static const MENU d64_menu = {
+     .state = &d64_state,
+     .dir = (u8 (*)(void *))d64_dir,
+diff --git a/firmware/menu_sd.c b/firmware/menu_sd.c
+index 4f78b45..217692f 100644
+--- a/firmware/menu_sd.c
++++ b/firmware/menu_sd.c
+@@ -582,6 +582,9 @@ static u8 sd_handle_c128_only_warning(const char *file_name, u8 element)
+         file_name, element);
+ }
+ 
++static u8 t80_run_c128(u8 disk_mode);
++static bool d64_starts_c128(const char *filename);
++
+ static u8 sd_handle_load(SD_STATE *state, const char *file_name, u8 file_type,
+                          u8 flags, u8 element)
+ {
+@@ -745,6 +748,11 @@ static u8 sd_handle_load(SD_STATE *state, const char *file_name, u8 file_type,
+ 
+             if (!(flags & SELECT_FLAG_ACCEPT) && autostart_d64())
+             {
++                if ((flags & SELECT_FLAG_C128) && d64_starts_c128(file_name))
++                {
++                    return t80_run_c128(DISK_MODE_D64);
++                }
++
+                 cfg_file.img.mode = DISK_MODE_D64;
+                 cfg_file.boot_type = CFG_DISK;
+                 return CMD_WAIT_SYNC;
+@@ -834,6 +842,28 @@ static u8 sd_handle_load(SD_STATE *state, const char *file_name, u8 file_type,
+     }
+ }
+ 
++// T80 modification: BASIC 7 programs start in the C128 mode
++static u8 t80_run_c128(u8 disk_mode)
++{
++    cfg_file.img.mode = disk_mode;
++    cfg_file.boot_type = CFG_BASIC_C128;
++    t80_autorun = true;
++    return CMD_WAIT_SYNC;
++}
++
++T80_FLASH static bool sd_is_c128_prg(const char *file_name)
++{
++    FIL file;
++    u8 start[2];
++    bool found = false;
++    if (file_open(&file, file_name, FA_READ))
++    {
++        found = file_read(&file, start, 2) == 2 && start[0] == 0x01 && start[1] == 0x1c;
++        file_close(&file);
++    }
++    return found;
++}
++
+ static u8 sd_handle_select(SD_STATE *state, u8 flags, u8 element)
+ {
+     u8 element_no = element;
+@@ -909,6 +939,11 @@ static u8 sd_handle_select(SD_STATE *state, u8 flags, u8 element)
+ 
+     if (!(flags & SELECT_FLAG_MOUNT) && file_type == FILE_PRG)
+     {
++        if ((flags & SELECT_FLAG_C128) && sd_is_c128_prg(cfg_file.file))
++        {
++            return t80_run_c128(DISK_MODE_FS);
++        }
++
+         cfg_file.img.mode = DISK_MODE_FS;
+         cfg_file.boot_type = CFG_DISK;
+         return CMD_WAIT_SYNC;
+diff --git a/firmware/t80drive.h b/firmware/t80drive.h
+new file mode 100644
+index 0000000..4b085d0
+--- /dev/null
++++ b/firmware/t80drive.h
+@@ -0,0 +1,267 @@
++// T80 modification, new file. The KFF2 as a disk drive for programs in the F6 mode, and
++// the program chosen in the menu. Uses the drive of the C64 mode (disk_drive.c), so the
++// card, D64, D71, D81 and DNP (read only) work the same way. The C128 side is
++// Remote128/src/kffdrive.s. Commands at $DE0B, see t80sd.h for the registers. Names and
++// strings are written to $DE0D, any write to $DE0C starts a new one.
++//   16              version, device number, 1 if a program was chosen in the menu
++//   17 lo=channel   open, name in the buffer. Answer: kernal error, 0 is fine
++//   18 lo=channel   close, 15 closes everything
++//   19 lo=channel   next byte. Answer: byte, ST
++//   20 lo=channel, hi=byte   write. Answer: kernal error
++//   21 lo=channel   end of a transfer, runs what was sent to channel 15
++//   22              load, name in the buffer, no name for the chosen program (once).
++//                   Answer: kernal error, size without the address (2), address (2)
++//   23              next part of it: length (0 at the end), data
++#define V80_VERSION 0xd8     // unlike anything an older firmware leaves in the buffer
++
++static bool v80_ready;
++static u16 v80_left, v80_pos;       // of the program in KFF_BUF
++static char v80_path[256];          // the current directory of this drive
++
++#define V80_CHANNELS ((DISK_CHANNEL *)(crt_ram_buf + 0x200))   // behind the REU registers
++
++T80_FLASH static void v80_init(void)
++{
++    D64_IMAGE *image = &d64_state.image;
++
++    v80_ready = true;
++    v80_left = 0;
++    disk_native = true;
++    current_image = image;
++
++    bool mounted = t80_autorun && chdir_last();
++    if (!t80_autorun)
++    {
++        cfg_file.img.mode = DISK_MODE_FS;   // the settings may be those of a cartridge
++        dir_change("/");
++    }
++    else if (mounted && cfg_file.img.mode == DISK_MODE_D64)
++    {
++        mounted = d64_open_image(cfg_file.file) != NULL;
++    }
++
++    if (t80_autorun && !mounted)
++    {
++        t80_autorun = false;
++        cfg_file.img.mode = DISK_MODE_FS;
++        dir_change("/");
++    }
++    dir_current(v80_path, sizeof(v80_path));
++
++    memset(V80_CHANNELS, 0, sizeof(DISK_CHANNEL) * 16);
++    disk_init_all_channels(image, V80_CHANNELS);
++    disk_last_error = DISK_STATUS_INIT;
++}
++
++// SDWeb is about to replace, rename or delete the file with this first cluster.
++// Going on with the old clusters could damage the card.
++T80_FLASH static void v80_release_file(u32 cluster)
++{
++    if (!v80_ready)
++    {
++        return;
++    }
++
++    if (cfg_file.img.mode)
++    {
++        D64_IMAGE *image = &d64_state.image;
++        if (!cluster || image->file.obj.sclust == cluster)
++        {
++            disk_init_all_channels(image, V80_CHANNELS);
++            d64_close(image);
++            cfg_file.img.mode = DISK_MODE_FS;
++        }
++        return;
++    }
++
++    for (u32 i=0; i<15; i++)
++    {
++        DISK_CHANNEL *channel = V80_CHANNELS + i;
++        if ((channel->buf_mode == DISK_BUF_NONE || channel->buf_mode == DISK_BUF_SAVE) &&
++            (!cluster || channel->file.obj.sclust == cluster))
++        {
++            disk_close_channel(channel);
++        }
++    }
++}
++
++// Before a restart
++T80_FLASH static void v80_close(void)
++{
++    if (v80_ready)
++    {
++        disk_init_all_channels(&d64_state.image, V80_CHANNELS);
++    }
++}
++
++static u8 v80_error(u8 cmd)
++{
++    return cmd == CMD_NONE || cmd == CMD_END_OF_FILE ? 0 :
++           cmd == CMD_NOT_FOUND ? 4 : 5;    // file not found, device not present
++}
++
++// The program itself, not its name. Two files can have the same first 16 characters.
++T80_FLASH static bool v80_open_chosen(DISK_CHANNEL *channel)
++{
++    if (cfg_file.img.mode)
++    {
++        D64_DIR_ENTRY *entry = d64_find_element(&d64_state, cfg_file.img.element);
++        if (!entry || !d64_is_valid_prg(entry))
++        {
++            return false;
++        }
++
++        disk_open_file_read(channel, entry);
++        return true;
++    }
++
++    channel->buf_mode = DISK_BUF_NONE;
++    return file_open(&channel->file, cfg_file.file, FA_READ);
++}
++
++T80_FLASH static u8 v80_load(DISK_CHANNEL *channel, u8 *answer)
++{
++    u8 cmd = CMD_NOT_FOUND;
++    v80_left = 0;
++
++    if (channel->filename[0])
++    {
++        cmd = disk_handle_load(channel);
++    }
++    else if (t80_autorun)
++    {
++        t80_autorun = false;
++        if (v80_open_chosen(channel))
++        {
++            u32 size = disk_read_data(channel, KFF_BUF + 2, 64*1024 - 2);
++            if (size > 2)
++            {
++                *(u16 *)KFF_BUF = size - 2;
++                cmd = CMD_NONE;
++            }
++        }
++        disk_close_channel(channel);
++        disk_last_error = cmd == CMD_NONE ? DISK_STATUS_OK : DISK_STATUS_NOT_FOUND;
++    }
++
++    if (cmd != CMD_NONE)
++    {
++        return cmd == CMD_NO_DRIVE ? 5 : 4;
++    }
++
++    memcpy(answer + 1, KFF_BUF, 4);
++    v80_left = *(u16 *)KFF_BUF;
++    v80_pos = 4;
++    return 0;
++}
++
++T80_FLASH static u8 v80_open(DISK_CHANNEL *channel)
++{
++    if (channel->number != 15)
++    {
++        disk_close_channel(channel);    // leaves the name alone
++    }
++
++    if (channel->number == 1)       // SAVE
++    {
++        PARSED_FILENAME parsed;
++        if (!disk_is_file_supported(channel->filename, &parsed))
++        {
++            return 5;
++        }
++        return v80_error(disk_handle_open_write(channel, &parsed));
++    }
++
++    return v80_error(disk_handle_open(channel));
++}
++
++T80_FLASH static u8 v80_run_command(u8 cmd, u16 arg, u8 *answer, const u8 *name, u8 len)
++{
++    if (!v80_ready)
++    {
++        v80_init();
++    }
++
++    DISK_CHANNEL *channel = V80_CHANNELS + (arg & 15);
++    switch (cmd)
++    {
++        case 16:
++            answer[0] = V80_VERSION;
++            answer[1] = device_number_d64();
++            answer[2] = t80_autorun;
++            return 1;
++
++        case 19:
++            answer[0] = '\r';
++            answer[1] = 0x42;
++            {
++                u8 result = disk_handle_send_byte(channel);
++                if (result != CMD_DISK_ERROR)
++                {
++                    answer[0] = *KFF_BUF;
++                    answer[1] = result == CMD_END_OF_FILE ? 0x40 : 0;
++                }
++            }
++            return 1;
++
++        case 23:
++        {
++            u16 size = v80_left < 255 ? v80_left : 255;
++            answer[0] = size;
++            memcpy(answer + 1, KFF_BUF + v80_pos, size);
++            v80_pos += size;
++            v80_left -= size;
++            return 1;
++        }
++
++        case 20:
++            answer[0] = v80_error(disk_write_byte(channel, arg >> 8));
++            return 1;
++    }
++
++    // Names are looked up in the directory of this drive. The commands of DNP128 and
++    // SDWeb go on in theirs afterwards.
++    char saved[256];
++    if (!dir_current(saved, sizeof(saved)))
++    {
++        strcpy(saved, "/");
++    }
++    if (!dir_change(v80_path))
++    {
++        dir_change("/");                // it was deleted
++    }
++
++    u8 result = 1;
++    switch (cmd)
++    {
++        case 17:
++        case 22:
++            if (cmd == 22)
++            {
++                channel = V80_CHANNELS;     // channel 0 as on a 1541
++                disk_close_channel(channel);
++            }
++            for (u32 i=0; i<len; i++)
++            {
++                channel->filename[i] = name[i] == 0xff ? '~' : name[i];
++            }
++            channel->filename[len] = 0;
++            answer[0] = cmd == 17 ? v80_open(channel) : v80_load(channel, answer);
++            break;
++
++        case 18:
++            disk_handle_close(channel, V80_CHANNELS);
++            break;
++
++        case 21:
++            disk_handle_unlisten(channel);
++            break;
++
++        default:
++            result = 2;
++    }
++
++    dir_current(v80_path, sizeof(v80_path));
++    dir_change(saved);
++    return result;
++}
+diff --git a/firmware/t80start.h b/firmware/t80start.h
+index 36fd0a0..1f8202e 100644
+--- a/firmware/t80start.h
++++ b/firmware/t80start.h
+@@ -95,8 +95,11 @@ T80_FLASH static bool t80_start_select(const char *path, CFG_FILE *cfg)
+     }
+ }
+ 
+-// dat_buf is free in the F6 mode, the fast RAM is nearly full
+-#define T80_START_CFG ((CFG_FILE *)dat_buf)
++// Free in the F6 mode, the fast RAM is nearly full. dat_buf may hold a program that the
++// C128 is loading, the channels of the drive are in front of this.
++#define T80_START_CFG ((CFG_FILE *)(crt_ram_buf + 60*1024))
++_Static_assert(0x200 + 16*sizeof(DISK_CHANNEL) <= 60*1024 &&
++               2*sizeof(CFG_FILE) <= 4*1024, "crt_ram_buf");
+ 
+ // Can this file be started? Leaves the card, the settings and the directory alone.
+ T80_FLASH static bool t80_start_check_file(const char *path)
+@@ -113,6 +116,7 @@ T80_FLASH static bool t80_start_file(const char *path)
+         return false;
+     }
+ 
++    v80_close();
+     CFG_FILE *saved = T80_START_CFG + 1;
+     *saved = cfg_file;
+     cfg_file = *T80_START_CFG;

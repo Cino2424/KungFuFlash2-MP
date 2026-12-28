@@ -1,0 +1,1001 @@
+diff --git a/firmware/Makefile b/firmware/Makefile
+index 0784a1b..3094ea4 100644
+--- a/firmware/Makefile
++++ b/firmware/Makefile
+@@ -151,7 +151,7 @@ $(BUILD_DIR)/$(TARGET).bin: $(BUILD_DIR)/$(TARGET).elf
+ $(BUILD_DIR)/$(TARGET).upd: $(BUILD_DIR)/$(TARGET).elf
+ 	@$(BIN) --gap-fill 0xff --pad-to 0x08018000 $< $@
+ 
+-	@head -c 16384 /dev/zero | LANG=C tr '\000' '\377' >> $@
++	@head -c 16384 /dev/zero | LC_ALL=C tr '\000' '\377' >> $@
+ 	@cat $(LAUNCHER) >> $@
+ 
+ $(BUILD_DIR):
+diff --git a/firmware/cartridges/t80sd.h b/firmware/cartridges/t80sd.h
+new file mode 100644
+index 0000000..a922387
+--- /dev/null
++++ b/firmware/cartridges/t80sd.h
+@@ -0,0 +1,149 @@
++/* DNP128, experimental read-only FAT service, T80 C128 mode only.
++   Main loop handles all FatFs operations. No filesystem calls in the ISR. */
++static volatile u8 sd80_cmd, sd80_status, sd80_lo, sd80_hi, sd80_pos;
++static u8 sd80_buf[256] __attribute__((aligned(32)));
++static FIL sd80_image;
++static DIR sd80_dir;
++static FILINFO sd80_info;
++static bool sd80_opened,sd80_browsing;
++static u16 sd80_index;
++/* Added after 2.T6: any file, long names, start. Commands 1 to 7 are unchanged as
++   long as command 1 gets argument 0, except for size and long name after byte 20.
++     1 with argument 1  list all files: 2 PRG, 6 directory, 8 DNP, 9 D64/D71/D81,
++                        10 other, 11 CRT
++     2                  byte 21 size (4), 25 length of the name, 26 name (229 at most)
++     8 entry            open a file: size (4), type
++     9 block            256 bytes at block * 256, zeros after the end of the file
++     10                 root directory
++     11 with $4B46      start the file opened with 8 like the menu does. The C128
++                        gets a reset. Status 2 if the file cannot be started. */
++#define SD80_LAST 11
++#define SD80_START 0x4b46
++/* The 64 KB of ITCM are full. This code runs in the main loop while the bus handler
++   has priority, so it can stay in flash. Not for anything the ISR calls. */
++#ifdef __arm__
++#define T80_FLASH __attribute__((noinline,section(".flash.t80")))
++#else
++#define T80_FLASH
++#endif
++static bool sd80_all,sd80_plain;
++// In t80start.h, behind the loader. main.c sets both before t80_loop runs.
++static bool (*t80_start_check)(const char *path);
++static bool (*t80_start)(const char *path);
++static bool sd80_start(void)
++{
++    char path[512];
++    if(!t80_start||f_getcwd(path,256)!=FR_OK)return false;
++    size_t n=strlen(path);
++    if(n&&path[n-1]!='/')path[n++]='/';
++    strcpy(path+n,sd80_info.fname);
++    return t80_start(path);
++}
++static u8 sd80_type(const FILINFO *f)
++{
++    char *p=(char*)f->fname;
++    size_t n=strlen(p);
++    if(!strchr(p,'.'))return f->fsize>2&&f->fsize<65536?2:10;
++    if(n<5||p[n-4]!='.')return 10;
++    p+=n-3;
++    if(compare_extension(p,"PRG"))return 2;
++    if(compare_extension(p,"D64")||compare_extension(p,"D71")||compare_extension(p,"D81"))return 9;
++    if(compare_extension(p,"CRT"))return 11;
++    return 10;
++}
++
++static void sd80_close(void)
++{
++    if(sd80_opened){f_close(&sd80_image);sd80_opened=false;}
++    if(sd80_browsing){f_closedir(&sd80_dir);sd80_browsing=false;}
++    sd80_plain=false;
++}
++static u8 sd80_next(void)
++{
++    while(sd80_index<65535){
++        if(f_readdir(&sd80_dir,&sd80_info)!=FR_OK)return 255;
++        if(!sd80_info.fname[0])return 0;
++        ++sd80_index;
++        if(sd80_info.fattrib&(AM_HID|AM_SYS))continue;
++        if(sd80_info.fattrib&AM_DIR)return 6;
++        char *p=sd80_info.fname;
++        size_t n=strlen(p);
++        if(n>4&&p[n-4]=='.'&&compare_extension(p+n-3,"DNP"))return 8;
++        if(sd80_all&&p[0]!='.')return sd80_type(&sd80_info);
++    }
++    return 0;
++}
++T80_FLASH static u8 sd80_run(u8 cmd,u16 arg)
++{
++    u8 *b=sd80_buf;
++    if(cmd==6){
++        if(!sd80_opened || sd80_plain || arg<256)return 2;
++        FSIZE_t offset=(FSIZE_t)(arg-256u)*256u;
++        if(offset+256u>f_size(&sd80_image))return 2;
++        UINT got=0;
++        if(f_lseek(&sd80_image,offset)!=FR_OK || f_tell(&sd80_image)!=offset)return 2;
++        if(f_read(&sd80_image,b,256,&got)!=FR_OK||got!=256)return 2;
++        return 1;
++    }
++    if(cmd==11)return arg==SD80_START&&sd80_plain&&sd80_start()?1:2;
++    memset(b,0,256);
++    if(cmd==9){
++        FSIZE_t offset=(FSIZE_t)arg*256u;
++        UINT got=0;
++        if(!sd80_plain||offset>=f_size(&sd80_image))return 2;
++        UINT want=f_size(&sd80_image)-offset<256?f_size(&sd80_image)-offset:256;
++        if(f_lseek(&sd80_image,offset)!=FR_OK||f_tell(&sd80_image)!=offset)return 2;
++        return f_read(&sd80_image,b,want,&got)==FR_OK&&got==want?1:2;
++    }
++    if(cmd==1){
++        sd80_close();sd80_all=arg&1;
++        if(f_opendir(&sd80_dir,"")!=FR_OK)return 2;
++        sd80_browsing=true;sd80_index=0;
++        char cwd[256];
++        if(f_getcwd(cwd,sizeof cwd)==FR_OK){
++            char* p=cwd;for(char* c=cwd;*c;c++)if(*c=='/')p=c+1;
++            if(!*p)p="KFF2 SD";
++            for(u8 i=0;i<16 && p[i];i++)b[i]=p[i];
++        }
++        return 1;
++    }
++    if(cmd==5||cmd==7||cmd==10){
++        sd80_close();
++        if(cmd==10&&f_chdir("/")!=FR_OK)return 2;
++        if(cmd==7 && f_chdir("..")!=FR_OK)return 2;
++        return 1;
++    }
++    if(!sd80_browsing)return 2;
++    if(cmd==2){
++        u8 type=sd80_next();
++        if(type==255)return 2;
++        if(!type)return 1;
++        b[0]=type;b[1]=sd80_index;b[2]=sd80_index>>8;
++        u32 blocks=sd80_info.fsize/256u;
++        b[3]=blocks;b[4]=blocks>>8;
++        for(u8 i=0;i<16 && sd80_info.fname[i];i++)b[5+i]=sd80_info.fname[i];
++        u32 size=type==6?0:sd80_info.fsize;
++        size_t n=strlen(sd80_info.fname);
++        if(n>229)n=229;
++        for(u8 i=0;i<4;i++){b[21+i]=size;size>>=8;}
++        b[25]=n;memcpy(b+26,sd80_info.fname,n);
++        return 1;
++    }
++    if((cmd!=3&&cmd!=4&&cmd!=8)||!arg||f_rewinddir(&sd80_dir)!=FR_OK)return 2;
++    sd80_index=0;u8 type=0;
++    while(sd80_index<arg){
++        type=sd80_next();
++        if(!type||type==255)return 2;
++    }
++    if(sd80_index!=arg || (cmd==8?type==6:type!=(cmd==3?6:8)))return 2;
++    sd80_close();
++    if(cmd==3)return f_chdir(sd80_info.fname)==FR_OK?1:2;
++    if(f_open(&sd80_image,sd80_info.fname,FA_READ)!=FR_OK)return 2;
++    sd80_opened=true;
++    if(cmd==8){
++        u32 size=f_size(&sd80_image);
++        for(u8 i=0;i<4;i++){b[i]=size;size>>=8;}
++        b[4]=type;sd80_plain=true;
++    }
++    return 1;
++}
+diff --git a/firmware/cartridges/t80web.h b/firmware/cartridges/t80web.h
+new file mode 100644
+index 0000000..79ac460
+--- /dev/null
++++ b/firmware/cartridges/t80web.h
+@@ -0,0 +1,449 @@
++/* SDWeb, new file. File service for the SD card, used by the Mac through REMOTE128.
++   IO2 window $DF00-$DFFF, T80 C128 mode only. The ISR only moves bytes between
++   the bus and two buffers, all FatFs work runs in t80_loop.
++
++   Request, written in ascending order and right aligned, $DFFF starts it:
++     data (n) | $DFF8 command, tag, n, CRC-32 of command, tag, n, data (4) | any byte
++   Answer, read from $DF00:
++     "KW81" | tag, status, n, CRC-32 of tag, status, n, data (4) | data (n)
++   Numbers are little endian. A repeated request gets the same answer again
++   without being executed twice. A wrong CRC never changes anything.
++
++   A file is written to KFFWEB.TMP in the target directory, read back from the
++   card and compared, and only then renamed. The old file stays until then. */
++#define W80_DATA 213
++#define W80_TMP  "KFFWEB.TMP"
++#define W80_OLD  "KFFWEB.OLD"
++enum { W80_HELLO=1, W80_LIST, W80_NEXT, W80_MKDIR, W80_BEGIN, W80_WRITE,
++       W80_VERIFY, W80_COMMIT, W80_ABORT,
++       // 2.T6, announced in the answer to HELLO
++       W80_DELETE, W80_SOURCE, W80_RENAME, W80_COPY, W80_STAMP, W80_OPEN, W80_READ, W80_SPACE,
++       W80_START, W80_GO };
++#define W80_FEATURES 1
++#define W80_LAST 223            // last byte of a full block, reading it loads the next one
++enum { W80_OK=1, W80_CRC, W80_BAD, W80_STATE, W80_EXISTS, W80_NOTFOUND, W80_DENIED,
++       W80_FULL, W80_IO, W80_OFFSET, W80_COMPARE, W80_LEFTOVER };
++enum { W80_IDLE, W80_WRITING, W80_CHECKING, W80_CHECKED, W80_READING };
++
++static u8 w80_req[256];
++// Readable before the first request, so that the Mac never writes to $DF00 blindly.
++// There could be a REU.
++static u8 w80_rsp[256]={'K','W','8','1'};
++static volatile u8 w80_go, w80_adv;
++static bool w80_stream;         // w80_rsp holds a block of the file being read
++static bool w80_copying, w80_launch;
++static u32 w80_stamp;           // date << 16 | time for the new file, 0 none
++static char w80_from[256];      // checked source of RENAME and copies
++static FIL w80_src;
++static u32 w80_last;            // CRC of the last executed request
++static bool w80_have_last;
++static u8 w80_keep[256];        // and its answer, a damaged request may come in between
++static FIL w80_file;
++static DIR w80_dir;
++static FILINFO w80_info;
++static bool w80_listing, w80_kept;
++static u8 w80_state, w80_fault;   // fault: why writing ended early
++static u32 w80_size, w80_pos, w80_want, w80_sum;
++static bool w80_replace;
++static char w80_lspath[256], w80_path[256], w80_tmp[256], w80_old[256];
++static u8 w80_block[4096] __attribute__((aligned(32)));
++
++static u32 w80_crc(u32 crc, const u8 *p, u32 n)
++{
++    static const u32 t[16] = {
++        0x00000000,0x1db71064,0x3b6e20c8,0x26d930ac,0x76dc4190,0x6b6b51f4,0x4db26158,0x5005713c,
++        0xedb88320,0xf00f9344,0xd6d6a3e8,0xcb61b38c,0x9b64c2b0,0x86d3d2d4,0xa00ae278,0xbdbdf21c };
++    crc=~crc;
++    while (n--) {
++        crc^=*p++;
++        crc=(crc>>4)^t[crc&15];
++        crc=(crc>>4)^t[crc&15];
++    }
++    return ~crc;
++}
++static u32 w80_get(const u8 *p) { return p[0]|((u32)p[1]<<8)|((u32)p[2]<<16)|((u32)p[3]<<24); }
++static void w80_put(u8 *p, u32 v) { for (u8 i=0;i<4;i++) { p[i]=v; v>>=8; } }
++static u8 w80_error(FRESULT r)
++{
++    switch (r) {
++    case FR_OK: return W80_OK;
++    case FR_EXIST: return W80_EXISTS;
++    case FR_NO_FILE: case FR_NO_PATH: return W80_NOTFOUND;
++    case FR_DENIED: case FR_WRITE_PROTECTED: return W80_DENIED;
++    case FR_INVALID_NAME: return W80_BAD;
++    default: return W80_IO;
++    }
++}
++// Absolute path without a zero byte, not one of our own names
++static bool w80_name(const u8 *p, u8 n, char *dst)
++{
++    if (!n || p[0]!='/') return false;
++    for (u8 i=0;i<n;i++) { if (p[i]<32) return false; dst[i]=p[i]; }
++    dst[n]=0;
++    return true;
++}
++static char *w80_leaf(char *path)
++{
++    char *leaf=path;
++    for (char *c=path;*c;c++) if (*c=='/') leaf=c+1;
++    return leaf;
++}
++static void w80_stop(void)
++{
++    if (w80_copying) { f_close(&w80_src); w80_copying=false; }
++    if (w80_state==W80_WRITING || w80_state==W80_CHECKING || w80_state==W80_READING) f_close(&w80_file);
++    if (w80_state!=W80_IDLE && w80_state!=W80_READING) f_unlink(w80_tmp);
++    w80_state=W80_IDLE;
++}
++static u8 w80_begin(const u8 *d, u8 n)
++{
++    w80_fault=0;
++    w80_stop();
++    if (n<11 || !w80_name(d+9,n-9,w80_path)) return W80_BAD;
++    char *leaf=w80_leaf(w80_path);
++    // no hidden files, among them the settings of the KFF2
++    if (!*leaf || *leaf=='.' || strlen(w80_path)+sizeof W80_TMP>sizeof w80_tmp) return W80_BAD;
++    strcpy(w80_tmp,w80_path); strcpy(w80_leaf(w80_tmp),W80_TMP);
++    strcpy(w80_old,w80_path); strcpy(w80_leaf(w80_old),W80_OLD);
++    FRESULT r=f_stat(w80_path,&w80_info);
++    if (r==FR_OK) {
++        if (w80_info.fattrib&(AM_DIR|AM_RDO|AM_HID|AM_SYS)) return W80_DENIED;
++        if (!(d[0]&1)) return W80_EXISTS;
++    } else if (r!=FR_NO_FILE) return w80_error(r);
++    w80_replace=r==FR_OK;
++    // left behind by a power failure while renaming, may be the only copy
++    if (w80_replace && f_stat(w80_old,&w80_info)==FR_OK) return W80_LEFTOVER;
++    w80_size=w80_get(d+1); w80_want=w80_get(d+5); w80_pos=0; w80_stamp=0;
++    r=f_open(&w80_file,w80_tmp,FA_CREATE_ALWAYS|FA_READ|FA_WRITE);
++    if (r!=FR_OK) return w80_error(r);
++    w80_state=W80_WRITING;
++    // take all the space now, a full card shows before the long transfer
++    r=f_lseek(&w80_file,w80_size);
++    bool room=r==FR_OK && f_tell(&w80_file)==w80_size;
++    if (room) r=f_lseek(&w80_file,0);
++    if (!room || r!=FR_OK) { w80_stop(); return r==FR_OK?W80_FULL:w80_error(r); }
++    if (d[0]&2) {               // the data comes from the file named by SOURCE
++        if (!w80_from[0]) { w80_stop(); return W80_STATE; }
++        r=f_open(&w80_src,w80_from,FA_READ);
++        if (r!=FR_OK) { w80_stop(); return w80_error(r); }
++        w80_copying=true; w80_want=0;
++        if (f_size(&w80_src)!=w80_size) { w80_stop(); return W80_COMPARE; }
++    }
++    return W80_OK;
++}
++static u8 w80_verify(void)
++{
++    FRESULT r;
++    UINT got;
++    if (w80_state==W80_WRITING) {
++        if (w80_pos!=w80_size) return W80_OFFSET;
++        if (w80_copying) { f_close(&w80_src); w80_copying=false; }
++        // close and open again, so that the data comes from the card
++        w80_state=W80_CHECKED;
++        r=f_close(&w80_file);
++        if (r==FR_OK) r=f_open(&w80_file,w80_tmp,FA_READ);
++        if (r!=FR_OK) { w80_stop(); return w80_error(r); }
++        w80_state=W80_CHECKING;
++        w80_pos=w80_sum=0;
++    }
++    if (w80_state==W80_CHECKED) return W80_OK;
++    if (w80_state!=W80_CHECKING) return W80_STATE;
++    // 64 KB per request, the C128 waits for its serial port meanwhile
++    for (u8 i=0;i<16 && w80_pos<w80_size;i++) {
++        UINT n=w80_size-w80_pos<sizeof w80_block?w80_size-w80_pos:sizeof w80_block;
++        r=f_read(&w80_file,w80_block,n,&got);
++        if (r!=FR_OK || got!=n) { w80_stop(); return W80_IO; }
++        w80_sum=w80_crc(w80_sum,w80_block,n);
++        w80_pos+=n;
++    }
++    if (w80_pos<w80_size) return W80_OK;
++    bool same=w80_sum==w80_want && f_size(&w80_file)==w80_size;
++    if (!same) { w80_stop(); return W80_COMPARE; }
++    f_close(&w80_file);
++    w80_state=W80_CHECKED;
++    return W80_OK;
++}
++static u8 w80_commit(void)
++{
++    if (w80_state!=W80_CHECKED) return W80_STATE;
++    sd80_close();               // DNP128 may have the old file open
++    FRESULT r;
++    if (w80_stamp) {            // the KFF2 has no clock, the Mac knows the date
++        w80_info.fdate=w80_stamp>>16; w80_info.ftime=w80_stamp;
++        f_utime(w80_tmp,&w80_info);
++    }
++    if (w80_replace && (r=f_rename(w80_path,w80_old))!=FR_OK) { w80_stop(); return w80_error(r); }
++    r=f_rename(w80_tmp,w80_path);
++    if (r!=FR_OK) {
++        if (w80_replace) f_rename(w80_old,w80_path);
++        w80_stop();
++        return w80_error(r);
++    }
++    w80_state=W80_IDLE;
++    if (w80_replace) f_unlink(w80_old);
++    return W80_OK;
++}
++// As many entries as fit: type (0 file, 1 directory), size (4), name length, name.
++// Nothing left: no data. With dates, time (2) and date (2) follow the size.
++static u8 w80_next(bool dates, u8 *b, u8 *n)
++{
++    u8 head=dates?10:6;
++    if (!w80_listing) return W80_STATE;
++    for (;;) {
++        if (!w80_kept) {
++            FRESULT r=f_readdir(&w80_dir,&w80_info);
++            if (r!=FR_OK) return w80_error(r);
++        }
++        w80_kept=false;
++        if (!w80_info.fname[0]) { w80_kept=true; return W80_OK; }
++        if (w80_info.fname[0]=='.' || (w80_info.fattrib&(AM_HID|AM_SYS)) ||
++            !strcmp(w80_info.fname,W80_TMP)) continue;
++        u32 len=strlen(w80_info.fname);
++        if (len>W80_DATA-10) continue;       // cannot be addressed either
++        if (*n+head+len>W80_DATA) { w80_kept=true; return W80_OK; }
++        b[*n]=(w80_info.fattrib&AM_DIR)?1:0;
++        w80_put(b+*n+1,(w80_info.fattrib&AM_DIR)?0:w80_info.fsize);
++        if (dates) w80_put(b+*n+5,w80_info.ftime|((u32)w80_info.fdate<<16));
++        b[*n+head-1]=len;
++        memcpy(b+*n+head,w80_info.fname,len);
++        *n+=head+len;
++    }
++}
++// Type and size must be those of the listing, so that a file changed since then
++// stays: type (0 file, 1 directory), size (4), path
++static u8 w80_listed(const u8 *d, u8 n)
++{
++    if (w80_state!=W80_IDLE) return W80_STATE;
++    if (n<7 || d[0]>1 || !w80_name(d+5,n-5,w80_path)) return W80_BAD;
++    char *leaf=w80_leaf(w80_path);
++    if (!*leaf || *leaf=='.') return W80_BAD;
++    if (w80_listing) { f_closedir(&w80_dir); w80_listing=false; }
++    FRESULT r=f_stat(w80_path,&w80_info);
++    if (r!=FR_OK) return w80_error(r);
++    if (w80_info.fattrib&(AM_RDO|AM_HID|AM_SYS)) return W80_DENIED;
++    bool dir=w80_info.fattrib&AM_DIR;
++    return dir!=d[0] || (!dir && w80_info.fsize!=w80_get(d+1)) ? W80_COMPARE : W80_OK;
++}
++// One file or one empty directory
++static u8 w80_delete(const u8 *d, u8 n)
++{
++    u8 s=w80_listed(d,n);
++    if (s!=W80_OK) return s;
++    sd80_close();               // DNP128 may have it open
++    return w80_error(f_unlink(w80_path));       // refuses a directory with content
++}
++static u8 w80_source(const u8 *d, u8 n)
++{
++    w80_from[0]=0; w80_launch=false;
++    u8 s=w80_listed(d,n);
++    if (s==W80_OK) strcpy(w80_from,w80_path);
++    return s;
++}
++// Is path equal to dir or below it? FatFs would cut off such a directory.
++static bool w80_inside(const char *path, const char *dir)
++{
++    #define W80_UP(c) ff_wtoupper(ff_oem2uni((u8)(c),FF_CODE_PAGE))
++    while (*dir) if (W80_UP(*path++)!=W80_UP(*dir++)) return false;
++    return !*path || *path=='/';
++}
++// Moves the file or directory named by SOURCE. Never replaces anything.
++static u8 w80_rename(const u8 *d, u8 n)
++{
++    if (w80_state!=W80_IDLE || !w80_from[0]) return W80_STATE;
++    if (!w80_name(d,n,w80_path)) return W80_BAD;
++    char *leaf=w80_leaf(w80_path);
++    if (!*leaf || *leaf=='.') return W80_BAD;
++    // the same name in other letters is allowed, a place inside itself is not
++    if (w80_inside(w80_path,w80_from) && w80_path[strlen(w80_from)]) return W80_BAD;
++    if (w80_listing) { f_closedir(&w80_dir); w80_listing=false; }
++    sd80_close();
++    FRESULT r=f_rename(w80_from,w80_path);
++    w80_from[0]=0;
++    return w80_error(r);
++}
++// 64 KB per request, like VERIFY
++static u8 w80_copy(void)
++{
++    UINT got, put;
++    if (w80_state!=W80_WRITING || !w80_copying) return w80_fault?w80_fault:W80_STATE;
++    for (u8 i=0;i<16 && w80_pos<w80_size;i++) {
++        UINT n=w80_size-w80_pos<sizeof w80_block?w80_size-w80_pos:sizeof w80_block;
++        if (f_read(&w80_src,w80_block,n,&got)!=FR_OK || got!=n ||
++            f_write(&w80_file,w80_block,n,&put)!=FR_OK || put!=n) {
++            w80_stop();
++            return w80_fault=W80_IO;
++        }
++        w80_want=w80_crc(w80_want,w80_block,n);
++        w80_pos+=n;
++    }
++    return W80_OK;
++}
++// Position (4), then up to 209 bytes. Nothing after the position: end of file.
++static u8 w80_read(u8 *b, u8 *bn)
++{
++    UINT got;
++    if (w80_state!=W80_READING) return W80_STATE;
++    w80_put(b,w80_pos); *bn=4;
++    if (f_tell(&w80_file)!=w80_pos && f_lseek(&w80_file,w80_pos)!=FR_OK) return W80_IO;
++    UINT n=w80_size-w80_pos<W80_DATA-4?w80_size-w80_pos:W80_DATA-4;
++    if (f_read(&w80_file,b+4,n,&got)!=FR_OK || got!=n) return W80_IO;
++    *bn+=n;
++    return W80_OK;
++}
++static u8 w80_space(u8 *b, u8 *bn)
++{
++    FATFS *fs;
++    DWORD clusters;
++    FRESULT r=f_getfree("",&clusters,&fs);
++    if (r!=FR_OK) return w80_error(r);
++    w80_put(b,(u32)((u64)clusters*fs->csize/2));                // KB
++    w80_put(b+4,(u32)((u64)(fs->n_fatent-2)*fs->csize/2));
++    *bn=8;
++    return W80_OK;
++}
++static u8 w80_run(u8 cmd, const u8 *d, u8 n, u8 *b, u8 *bn)
++{
++    FRESULT r;
++    UINT done;
++    switch (cmd) {
++    case W80_HELLO:
++        b[0]=w80_state; w80_put(b+1,w80_pos); b[5]=W80_FEATURES; *bn=6;
++        return W80_OK;
++    case W80_LIST:
++        // also during a transfer, w80_path belongs to that
++        if (!w80_name(d,n,w80_lspath)) return W80_BAD;
++        if (w80_listing) f_closedir(&w80_dir);
++        r=f_opendir(&w80_dir,w80_lspath);
++        w80_listing=r==FR_OK; w80_kept=false;
++        return w80_error(r);
++    case W80_NEXT:
++        return w80_next(n && d[0]==1,b,bn);
++    case W80_MKDIR:
++        if (w80_state!=W80_IDLE) return W80_STATE;
++        if (!w80_name(d,n,w80_path) || *w80_leaf(w80_path)=='.') return W80_BAD;
++        return w80_error(f_mkdir(w80_path));
++    case W80_BEGIN:
++        return w80_begin(d,n);
++    case W80_WRITE:
++        if (w80_state!=W80_WRITING) return w80_fault?w80_fault:W80_STATE;
++        if (n<5) return W80_BAD;
++        u32 at=w80_get(d);
++        n-=4;
++        w80_put(b,w80_pos); *bn=4;
++        if (at!=w80_pos) return W80_OFFSET;
++        if (n>w80_size-w80_pos) return W80_BAD;
++        r=f_write(&w80_file,d+4,n,&done);
++        if (r!=FR_OK || done!=n) { w80_stop(); return w80_fault=W80_IO; }
++        w80_pos+=n;
++        w80_put(b,w80_pos);
++        return W80_OK;
++    case W80_VERIFY: {
++        u8 s=w80_verify();
++        w80_put(b,w80_pos); b[4]=w80_state==W80_CHECKED; *bn=5;
++        return s;
++    }
++    case W80_COMMIT:
++        return w80_commit();
++    case W80_ABORT:
++        w80_stop();
++        return W80_OK;
++    case W80_DELETE:
++        return w80_delete(d,n);
++    case W80_SOURCE:
++        return w80_source(d,n);
++    case W80_RENAME:
++        return w80_rename(d,n);
++    case W80_COPY: {
++        u8 s=w80_copy();
++        w80_put(b,w80_pos); *bn=4;
++        return s;
++    }
++    case W80_STAMP:             // time (2), date (2), any time before COMMIT
++        if (w80_state==W80_IDLE || w80_state==W80_READING) return W80_STATE;
++        if (n!=4) return W80_BAD;
++        w80_stamp=w80_get(d);
++        return W80_OK;
++    case W80_OPEN:
++        if (w80_state!=W80_IDLE) return W80_STATE;
++        if (!w80_name(d,n,w80_path) || *w80_leaf(w80_path)=='.') return W80_BAD;
++        r=f_open(&w80_file,w80_path,FA_READ);
++        if (r!=FR_OK) return w80_error(r);
++        w80_state=W80_READING; w80_pos=0; w80_size=f_size(&w80_file);
++        w80_put(b,w80_size); *bn=4;
++        return W80_OK;
++    case W80_READ:
++        if (n!=4 || w80_get(d)>w80_size) return W80_BAD;
++        if (w80_state!=W80_READING) return W80_STATE;
++        w80_pos=w80_get(d);
++        w80_stream=true;
++        return w80_read(b,bn);
++    case W80_START:             // can it be started? GO does it, the C128 leaves this mode
++        w80_launch=false;
++        if (w80_state!=W80_IDLE) return W80_STATE;
++        if (!w80_name(d,n,w80_from) || !t80_start_check || !t80_start_check(w80_from)) return W80_BAD;
++        w80_launch=true;
++        return W80_OK;
++    case W80_GO:                // no answer unless it fails
++        if (!w80_launch || w80_state!=W80_IDLE) return W80_STATE;
++        w80_launch=false;
++        if (w80_listing) { f_closedir(&w80_dir); w80_listing=false; }
++        sd80_close();
++        t80_start(w80_from);
++        return W80_IO;
++    case W80_SPACE:
++        return w80_space(b,bn);
++    }
++    return W80_BAD;
++}
++// With REMOTE128.ROM on the card, power on always starts the F6 mode, even if a
++// game was started last. A file KEIN-F6.TXT in the root directory turns this off.
++static bool w80_default_f6(void)
++{
++    return f_stat("/REMOTE128.ROM",&w80_info)==FR_OK && w80_info.fsize==8192 &&
++           f_stat("/KEIN-F6.TXT",&w80_info)==FR_NO_FILE;
++}
++// Called by t80_loop. The ISR leaves w80_req alone while w80_go is set.
++static void w80_answer(u8 tag, u8 status, u8 bn)
++{
++    memcpy(w80_rsp,"KW81",4);
++    w80_rsp[4]=tag; w80_rsp[5]=status; w80_rsp[6]=bn;
++    w80_put(w80_rsp+7,w80_crc(w80_crc(0,w80_rsp+4,3),w80_rsp+11,bn));
++}
++T80_FLASH static void w80_service(void)
++{
++    if (w80_adv) {
++        // The Mac has read a block to its end: show the next one without a request.
++        // Block and CRC tell the Mac if it was too early, then it asks with READ.
++        if (w80_stream && !w80_go && w80_rsp[6]==W80_DATA) {
++            u8 bn=0, status;
++            w80_pos+=W80_DATA-4;
++            status=w80_read(w80_rsp+11,&bn);
++            w80_answer(w80_rsp[4],status,bn);
++        }
++        COMPILER_BARRIER();
++        w80_adv=0;
++    }
++    if (!w80_go) return;
++    COMPILER_BARRIER();
++    w80_stream=false;
++    u8 cmd=w80_req[0xf8], tag=w80_req[0xf9], n=w80_req[0xfa], bn=0, status=W80_CRC;
++    u32 crc=0;
++    u8 *b=w80_rsp+11;
++    bool good=false;
++    if (n<=W80_DATA) {
++        crc=w80_crc(w80_crc(0,w80_req+0xf8,3),w80_req+0xf8-n,n);
++        good=crc==w80_get(w80_req+0xfb);
++    }
++    if (good && w80_have_last && crc==w80_last && cmd!=W80_HELLO && cmd!=W80_READ) {
++        memcpy(w80_rsp,w80_keep,sizeof w80_rsp);
++    } else {
++        if (good) status=w80_run(cmd,w80_req+0xf8-n,n,b,&bn);
++        w80_answer(tag,status,bn);
++        if (good) {
++            w80_last=crc; w80_have_last=true;
++            memcpy(w80_keep,w80_rsp,sizeof w80_keep);
++        }
++    }
++    COMPILER_BARRIER();
++    w80_go=0;
++}
+diff --git a/firmware/cartridges/term80.c b/firmware/cartridges/term80.c
+new file mode 100644
+index 0000000..1f0a92b
+--- /dev/null
++++ b/firmware/cartridges/term80.c
+@@ -0,0 +1,147 @@
++// T80 prototype, new file. IO1 only, no ROM. UART work stays outside the ISR.
++// Single producer/consumer indices, each has one writer. 8191 usable bytes.
++#include "t80sd.h"
++#include "t80web.h"
++#ifndef T80_WRITE_WAIT
++// COMP0 is PHI2_HIGH plus the user's phi2 offset, so this follows both.
++#define T80_WRITE_WAIT() WAIT_UNTIL(DWT->COMP0 + (PAL_PHI2_WRITE_DELAY - PAL_PHI2_HIGH))
++#endif
++static volatile u32 t_head, t_tail, t_pending, t_active, t_lost;
++static volatile u8 t_tx;
++// 2.T6: UART speed 115200 << n. Requested by the C128, switched in t80_loop.
++static volatile u8 t_rate, t_rate_want;
++FORCE_INLINE bool t80_read_handler(u32 control, u32 addr)
++{
++    if (control & C64_IO1) {
++        if (control & C64_IO2) return false;
++        C64_DATA_WRITE(w80_rsp[addr & 255]);
++        if ((addr & 255)==W80_LAST) w80_adv=1;
++        return true;
++    }
++    switch (addr & 255) {
++    case 11: C64_DATA_WRITE(0x4b); return true;
++    case 12: C64_DATA_WRITE(sd80_status); return true;
++    case 13: {
++        u8 data=sd80_buf[sd80_pos];
++        C64_DATA_WRITE(data); ++sd80_pos; return true;
++    }
++    case 8: C64_DATA_WRITE(0x54); return true;
++    case 9: {
++        u8 status = 0x20 | (t_head!=t_tail ? 128:0) | (t_pending ? 0:64) | (t_rate<<1) | t_lost;
++        C64_DATA_WRITE(status);
++        return true;
++    }
++    case 10: {
++        u32 pos=t_tail;
++        u8 ch=scratch_buf[pos];
++        C64_DATA_WRITE(ch);
++        if (pos!=t_head) t_tail=(pos+1)&8191;
++        return true;
++    }
++    }
++    return false;
++}
++FORCE_INLINE void t80_write_handler(u32 control,u32 addr,u32 data)
++{
++    if ((control & (C64_IO1|C64_IO2)) == (C64_IO1|C64_IO2)) return;
++    // The bus handler samples right after phi2 goes high. The C128 CPU may not
++    // drive the bus yet, then the previous byte ($DE) is still there. Read again
++    // at the point the other handlers use for writes (WRITE_DELAY).
++    T80_WRITE_WAIT();
++    data=(u8)C64_DATA_READ();
++    if (control & C64_IO1) {
++        if (!w80_go) {
++            w80_req[addr & 255]=data;
++            COMPILER_BARRIER();
++            if ((addr & 255)==255) w80_go=1;
++        }
++        return;
++    }
++    if ((addr&255)==14 && sd80_status!=128) sd80_lo=data;
++    if ((addr&255)==15 && sd80_status!=128) sd80_hi=data;
++    if ((addr&255)==11 && sd80_status!=128 && data>=1 && data<=SD80_LAST) {
++        sd80_status=128;
++        COMPILER_BARRIER();
++        sd80_cmd=data;
++    }
++    if ((addr&255)==8) { t_active=(u8)data==0x54; if (!data) t_rate_want=0; }
++    if ((addr&255)==9 && data>=0xb0 && data<=0xb2) t_rate_want=data&3;
++    if ((addr&255)==10 && !t_pending) { t_tx=(u8)data; t_pending=1; }
++}
++C64_BUS_HANDLER(t80)
++
++// 2.T3: optional C128 function ROM from the SD card, served next to IO1.
++// 4 KB for ROML ($8000) and 4 KB for ROMH ($F000), each repeated in its area.
++// Lives in the upper half of scratch_buf, the UART FIFO uses the lower half.
++// 1 MHz reads only. The C128 starts slow and calls the ROM once from BASIC.
++#define T80_ROM_FILE "/REMOTE128.ROM"
++#define T80_ROM_SIZE 8192
++#define T80_ROM (&scratch_buf[8192])
++FORCE_INLINE bool t80rom_read_handler(u32 control, u32 addr)
++{
++    if ((control & (C64_ROML|C64_ROMH)) != (C64_ROML|C64_ROMH)) {
++        C64_DATA_WRITE((u8)T80_ROM[(addr & 0xfff) | ((addr & 0x4000) >> 2)]);
++        return true;
++    }
++    return t80_read_handler(control, addr);
++}
++FORCE_INLINE void t80rom_write_handler(u32 control,u32 addr,u32 data)
++{
++    t80_write_handler(control, addr, data);
++}
++C64_BUS_HANDLER(t80rom)
++
++static bool t80_load_rom(void)
++{
++    FIL file;
++    if (!file_open(&file, T80_ROM_FILE, FA_READ)) return false;
++    bool ok = f_size(&file) == T80_ROM_SIZE &&
++              file_read(&file, dat_buf, T80_ROM_SIZE) == T80_ROM_SIZE &&
++              memcmp(&dat_buf[7], "CBM", 3) == 0;
++    file_close(&file);
++    if (ok) memcpy(T80_ROM, dat_buf, T80_ROM_SIZE);
++    return ok;
++}
++// Bytes written before the request still leave at the old speed. The C128 has to
++// wait for the new speed in $DE09 before it writes more.
++static void t80_set_rate(void)
++{
++    u8 want=t_rate_want;
++    COMPILER_BARRIER();
++    if (want==t_rate || t_pending || !(USART3->ISR & USART_ISR_TC)) return;
++    u32 baud=(u32)BAUD_RATE<<want;
++    USART3->CR1&=~USART_CR1_UE;         // BRR can only be written while disabled
++    USART3->BRR=(USART_CLK+baud/2)/baud;
++    USART3->CR1|=USART_CR1_UE;
++    t_rate=want;
++}
++static void t80_loop(void)
++{
++    for (;;) {
++        if(sd80_cmd){
++            u8 result=sd80_run(sd80_cmd,((u16)sd80_hi<<8)|sd80_lo);
++            sd80_pos=0;sd80_cmd=0;
++            COMPILER_BARRIER();
++            sd80_status=result;
++        }
++        if (w80_go || w80_adv) w80_service();
++        t80_set_rate();
++        if (USART3->ISR & USART_ISR_ORE) {
++            USART3->ICR=USART_ICR_ORECF;
++            if (t_active) t_lost=1;
++        }
++        if (usart_gotc()) {
++            u8 ch=usart_getc();
++            u32 next=(t_head+1)&8191;
++            if (t_active) {
++                if (next!=t_tail) {
++                    scratch_buf[t_head]=ch;
++                    COMPILER_BARRIER();
++                    t_head=next;
++                } else t_lost=1;
++            }
++        }
++        if (t_pending && usart_can_putc()) { usart_putc(t_tx); t_pending=0; }
++        if (!t_active) { t_head=t_tail; t_lost=0; }
++    }
++}
+diff --git a/firmware/fatfs/ffconf.h b/firmware/fatfs/ffconf.h
+index f2eed0b..0e874f7 100644
+--- a/firmware/fatfs/ffconf.h
++++ b/firmware/fatfs/ffconf.h
+@@ -42,7 +42,7 @@
+ /* This option switches f_expand(). (0:Disable or 1:Enable) */
+ 
+ 
+-#define FF_USE_CHMOD	0
++#define FF_USE_CHMOD	1
+ /* This option switches attribute control API functions, f_chmod() and f_utime().
+ /  (0:Disable or 1:Enable) Also FF_FS_READONLY needs to be 0 to enable this option. */
+ 
+diff --git a/firmware/loader.c b/firmware/loader.c
+index a1e1e18..27a530c 100644
+--- a/firmware/loader.c
++++ b/firmware/loader.c
+@@ -1070,8 +1070,17 @@ static bool c64_set_mode(void)
+             }
+             else
+             {
++                // T80 modification: native C128 UART mode, with function ROM if present
++                if (t80_load_rom())
++                {
++                    C64_INSTALL_HANDLER(t80rom_handler);
++                }
++                else
++                {
++                    C64_INSTALL_HANDLER(t80_handler);
++                }
+                 C64_CRT_CONTROL(STATUS_LED_OFF|CRT_PORT_NONE);
+-                c64_reset_release();
++                c64_enable();
+             }
+             result = true;
+         }
+@@ -1118,6 +1127,12 @@ static void autoload_reu(void)
+ {
+     load_cfg();
+ 
++    // T80 modification: saved below, so that a reset stays in this mode
++    if (power_on_reset && !reu_enabled() && w80_default_f6())
++    {
++        cfg_file.boot_type = CFG_BASIC_C128;
++    }
++
+     if ((cfg_file.flags & CFG_FLAG_REU_DISABLED) ||
+         cfg_file.boot_type == CFG_CRT || cfg_file.boot_type == CFG_USB ||
+         cfg_file.boot_type == CFG_KILL || cfg_file.boot_type == CFG_DIAG)
+diff --git a/firmware/main.c b/firmware/main.c
+index b943f95..a40f1f4 100644
+--- a/firmware/main.c
++++ b/firmware/main.c
+@@ -33,11 +33,13 @@
+ #include "filesystem.c"
+ #include "file_types.c"
+ #include "cartridge.c"
++#include "term80.c"
+ #include "commands.c"
+ #include "disk_drive.h"
+ #include "menu.c"
+ #include "disk_drive.c"
+ #include "eapi.c"
++#include "t80start.h"
+ #include "diagnostic.c"
+ 
+ int main(void)
+@@ -62,7 +64,8 @@ int main(void)
+ 	// Copy RAM buffer to crt_buf to free up dat_buf for KFF
+     crt_sram_copy();
+ 
+-    if (!auto_boot() || no_autostart_prg())
++    bool start_file = t80_start_signature();
++    if (!auto_boot() || (!start_file && no_autostart_prg()))
+     {
+         c64_disable();
+         c64_launcher_enable();
+@@ -84,6 +87,14 @@ int main(void)
+         restart_to_menu();
+     }
+ 
++    // T80 modification: F6 with REU off owns J3.
++    if (cfg_file.boot_type == CFG_BASIC_C128 && !reu_enabled())
++    {
++        t80_start_check = t80_start_check_file;
++        t80_start = t80_start_file;
++        t80_loop();
++    }
++
+     if (cfg_file.boot_type == CFG_TXT)
+     {
+         start_text_reader();
+diff --git a/firmware/t80start.h b/firmware/t80start.h
+new file mode 100644
+index 0000000..f363c27
+--- /dev/null
++++ b/firmware/t80start.h
+@@ -0,0 +1,127 @@
++// T80 modification, new file. Starts a file from the SD card out of the F6 mode, the
++// same way the menu would. Everything is checked first, then the choice is saved and
++// the KFF2 restarts, which resets the C128 as well.
++// Paths are absolute and in code page 437.
++#define T80_START_SIGNATURE "KungFu:Start"
++#define T80_START_BUF (&scratch_buf[32])        // behind the menu signature
++
++// The setting "autostart PRG" only matters after a reset, not for this restart
++static bool t80_start_signature(void)
++{
++    bool found = memcmp(T80_START_BUF, T80_START_SIGNATURE, sizeof(T80_START_SIGNATURE)) == 0;
++    memset(T80_START_BUF, 0, sizeof(T80_START_SIGNATURE));
++    return found;
++}
++
++// Fills in what the menu would save. Changes nothing else.
++T80_FLASH static bool t80_start_select(const char *path, CFG_FILE *cfg)
++{
++    const char *name = strrchr(path, '/');
++    if (path[0] != '/' || !name)
++    {
++        return false;
++    }
++
++    size_t dir = name - path;
++    name++;
++    if (dir + 2 > sizeof(cfg->path) || !name[0] || name[0] == '.' ||
++        strlen(name) >= sizeof(cfg->file))
++    {
++        return false;
++    }
++
++    FILINFO info;
++    if (!file_stat(path, &info) || (info.fattrib & (AM_DIR|AM_HID|AM_SYS)))
++    {
++        return false;
++    }
++
++    *cfg = cfg_file;
++    memcpy(cfg->path, path, dir);
++    cfg->path[dir] = 0;
++    if (!dir)
++    {
++        strcpy(cfg->path, "/");
++    }
++    strcpy(cfg->file, name);
++
++    switch (get_file_type(&info))
++    {
++        case FILE_PRG:
++            cfg->img.mode = DISK_MODE_FS;
++            cfg->img.element = ELEMENT_NOT_SELECTED;
++            cfg->boot_type = CFG_DISK;
++            return true;
++
++        case FILE_P00:
++            cfg->img.mode = PRG_MODE_P00;
++            cfg->img.element = ELEMENT_NOT_SELECTED;
++            cfg->boot_type = CFG_PRG;
++            return true;
++
++        case FILE_D64:
++            cfg->img.mode = DISK_MODE_D64;
++            cfg->img.element = 0;           // LOAD"*"
++            cfg->boot_type = CFG_DISK;
++            return true;
++
++        case FILE_CRT:
++        {
++            FIL file;
++            CRT_HEADER header;
++            if (!file_open(&file, path, FA_READ))
++            {
++                return false;
++            }
++            bool valid = crt_load_header(&file, &header) &&
++                         crt_is_supported(header.cartridge_type);
++            file_close(&file);
++            if (!valid)
++            {
++                return false;
++            }
++            cfg->crt.type = header.cartridge_type;
++            cfg->crt.hw_rev = header.hardware_revision;
++            cfg->crt.exrom = header.exrom;
++            cfg->crt.game = header.game;
++            cfg->crt.flags = CRT_FLAG_NONE;
++            cfg->boot_type = CFG_CRT;
++            return true;
++        }
++
++        default:
++            return false;
++    }
++}
++
++// dat_buf is free in the F6 mode, the fast RAM is nearly full
++#define T80_START_CFG ((CFG_FILE *)dat_buf)
++
++// Can this file be started? Leaves the card, the settings and the directory alone.
++T80_FLASH static bool t80_start_check_file(const char *path)
++{
++    return t80_start_select(path, T80_START_CFG);
++}
++
++// Returns only on failure, with nothing changed. Files open for writing have to be
++// closed before.
++T80_FLASH static bool t80_start_file(const char *path)
++{
++    if (!t80_start_select(path, T80_START_CFG))
++    {
++        return false;
++    }
++
++    CFG_FILE *saved = T80_START_CFG + 1;
++    *saved = cfg_file;
++    cfg_file = *T80_START_CFG;
++    if (!save_cfg())
++    {
++        cfg_file = *saved;
++        save_cfg();     // the file may be cut short already
++        return false;
++    }
++
++    memcpy(T80_START_BUF, T80_START_SIGNATURE, sizeof(T80_START_SIGNATURE));
++    system_restart();
++}

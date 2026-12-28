@@ -1,0 +1,290 @@
+<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kung Fu Flash 2 MP · KFF2-Karte</title><link rel="icon" href="data:,">
+<style>
+:root{color-scheme:light dark;--bg:#f4f6f5;--panel:#fff;--soft:#e9eeec;--line:#d5dddb;--text:#16211f;--muted:#5b6b68;--acc:#0b746a;--on:#fff;--sel:#d3ebe7;--bad:#b3341f}
+@media(prefers-color-scheme:dark){:root{--bg:#111719;--panel:#172022;--soft:#202b2d;--line:#2b383a;--text:#e4e6df;--muted:#a0b3b0;--acc:#7bebe1;--on:#0d2220;--sel:#1f4442;--bad:#ff9d8f}}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.4 system-ui}
+button,input{font:inherit;color:inherit}
+button{background:none;border:1px solid var(--line);border-radius:8px;padding:8px 12px;cursor:pointer}
+button:hover:not(:disabled){background:var(--soft)}button:disabled{opacity:.4;cursor:default}
+:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
+.main{background:var(--acc)!important;color:var(--on);border-color:var(--acc);font-weight:600}.danger{color:var(--bad)}.muted{color:var(--muted)}
+input[type=text],input[type=password],input[type=search]{border:1px solid var(--line);background:var(--bg);border-radius:8px;padding:9px 11px;width:100%}
+input[type=checkbox]{width:18px;height:18px;accent-color:var(--acc);vertical-align:middle}
+header{position:sticky;top:0;z-index:2;background:var(--panel);border-bottom:1px solid var(--line);padding:10px 14px;display:grid;gap:9px}
+.row{display:flex;gap:7px;flex-wrap:wrap;align-items:center}.gap{flex:1}
+#path button{border:0;padding:5px 7px}#search{width:170px!important}
+#state{font-size:13.5px}
+main{padding:0 14px 40vh;max-width:1000px;margin:auto}
+#msg{margin:12px 0;padding:10px 12px;border:1px solid var(--bad);border-radius:8px;color:var(--bad);display:flex;gap:10px}#msg span{flex:1}#msg button{border:0;padding:0 6px}
+#list{list-style:none;margin:0;padding:6px 0}
+#list li{display:flex;gap:10px;align-items:center;border-bottom:1px solid var(--line);padding:3px 4px}
+#list li.on{background:var(--sel)}#list li.cut{opacity:.5}
+#list .name{flex:1;min-width:0;text-align:left;border:0;overflow-wrap:anywhere;padding:9px 4px}
+#list small{color:var(--muted);white-space:nowrap;text-align:right;font-variant-numeric:tabular-nums}
+.empty{text-align:center;padding:60px 16px;color:var(--muted)}
+#jobs{position:fixed;inset:auto 0 0;background:var(--panel);border-top:1px solid var(--line);padding:10px 14px;max-height:36vh;overflow:auto;z-index:3}
+#jobs li{display:flex;gap:10px;align-items:center;padding:5px 0;overflow-wrap:anywhere}#jobs ul{list-style:none;margin:0;padding:0}#jobs li div{flex:1;min-width:0}
+progress{width:100%;height:6px;accent-color:var(--acc);display:block}
+dialog{background:var(--panel);color:inherit;border:1px solid var(--line);border-radius:12px;width:min(440px,92vw);padding:20px}dialog::backdrop{background:#0007}
+dialog p{margin:0 0 14px;overflow-wrap:anywhere;white-space:pre-line}dialog .row{margin-top:16px;justify-content:end}
+#login{max-width:340px;margin:16vh auto;padding:20px;display:grid;gap:12px}#login h1{font-size:20px;margin:0}
+body.drop{box-shadow:inset 0 0 0 3px var(--acc)}
+@media(max-width:560px){#list small.date{display:none}#search{flex:1}}
+</style>
+<form id="login" hidden><h1 id="hello">KFF2-Karte</h1><p class="muted" id="hint" style="margin:0"></p>
+<label for="pw" id="pwl">Passwort</label><input id="pw" type="password" autocomplete="current-password" maxlength="64" required><button class="main" id="enter">Anmelden</button><div id="why" role="alert" class="danger"></div></form>
+<div id="app" hidden><header>
+<div class="row"><nav id="path" class="row" aria-label="Ordner"></nav><span class="gap"></span><span id="state" class="muted" role="status"></span></div>
+<div class="row"><button class="main" id="up">Hochladen</button><button id="dir">Neuer Ordner</button><button id="again">Neu laden</button><span class="gap"></span><input id="search" type="search" placeholder="In diesem Ordner suchen" aria-label="In diesem Ordner suchen"></div>
+<div class="row" id="sel" hidden><b id="count"></b><button id="get">Herunterladen</button><button id="ren">Umbenennen</button><button id="copy">Kopieren</button><button id="cut">Verschieben</button><button id="del" class="danger">Löschen</button><button id="none">Auswahl aufheben</button></div>
+<div class="row" id="clip" hidden><span id="cliptext"></span><button id="paste" class="main">Hier einfügen</button><button id="drop">Verwerfen</button></div>
+</header><main><div id="msg" role="alert" hidden><span></span><button aria-label="Meldung schließen">✕</button></div>
+<ul id="list"></ul><p id="space" class="muted"></p><p><button id="code">Code von REMOTE128 …</button> <button id="newpw">Passwort ändern …</button></p></main>
+<section id="jobs" aria-label="Aufträge" hidden><ul></ul></section></div>
+<input type="file" id="file" multiple hidden>
+<dialog id="box"><form method="dialog"><p id="ask"></p><input id="val" type="text"><div class="row"><button value="" formnovalidate>Abbrechen</button><button value="1" class="main" id="yes"></button></div></form></dialog>
+<script>
+'use strict';
+const $=i=>document.getElementById(i),MKDIR=4,BEGIN=5,VERIFY=7,COMMIT=8,ABORT=9,DELETE=10,SOURCE=11,RENAME=12,COPY=13,STAMP=14,OPEN=15,SPACE=17,PIECE=209*18;
+const ERR={3:'Name oder Befehl nicht möglich',4:'Der Vorgang wurde unterbrochen',5:'Den Namen gibt es dort schon',6:'Das gibt es auf der Karte nicht (mehr)',7:'Zugriff verweigert. Geschützt, Ordner nicht leer oder Stammordner voll',8:'Auf der Karte ist zu wenig Platz',9:'Fehler beim Zugriff auf die Karte',10:'Daten unvollständig',11:'Hat sich seit der Anzeige geändert. Bitte neu laden',12:'Im Ordner liegt noch KFFWEB.OLD von einem Stromausfall. Das ist die alte Fassung einer Datei, bitte erst umbenennen',
+100:'Der C128 ist nicht verbunden. Er muss eingeschaltet sein und REMOTE128 muss laufen. In einem Spiel oder im Terminal geht es nicht',101:'Der Raspberry Pi benutzt gerade die Karte. Bitte gleich noch einmal versuchen',102:'In einem anderen Fenster läuft noch ein Auftrag',103:'Das KFF2 ist nicht im Modus F6',104:'Das geht erst mit KFF2-Firmware 2.T6',105:'Die Verbindung zum C128 ist abgerissen'};
+class Stop extends Error{}
+const err=s=>Object.assign(new Error(ERR[s]||'Fehler '+s),{s});
+// ---- Verbindung zum ESP32
+async function web(path,body,job){
+  let r;
+  try{r=await fetch(path,{method:body===undefined?'GET':'POST',body,headers:job?{'X-Job':job}:{}})}catch{throw new Error('Der ESP32 antwortet nicht')}
+  if(r.status===401&&path!=='/password'){start();throw new Error('Bitte anmelden')}
+  if(!r.ok)throw new Error(await r.text());
+  try{return new Uint8Array(await r.arrayBuffer())}catch{throw new Error('Die Antwort des ESP32 ist unvollständig')}
+}
+const bytes=(...a)=>{let o=[];for(const x of a)typeof x==='number'?o.push(x):o.push(...x);return new Uint8Array(o)};
+const u32=v=>[v&255,v>>>8&255,v>>>16&255,v>>>24];
+const num=(b,i)=>(b[i]|b[i+1]<<8|b[i+2]<<16|b[i+3]<<24)>>>0;
+function latin(path){
+  path=path.normalize('NFC');
+  for(const p of path.split('/').slice(1))if(p&&(/^[. ]|[. ]$|[\0-\x1f\x7f-\x9f\\:*?"<>|]/.test(p)||/^KFFWEB\.(TMP|OLD)$/i.test(p)))throw new Error('„'+p+'“ ist als Name auf der Karte nicht möglich');
+  const b=[...path].map(c=>c.codePointAt(0));
+  if(b.some(c=>c>255))throw new Error('Ein Zeichen in „'+path+'“ ist auf der Karte nicht möglich');
+  if(b.length>200)throw new Error('Der Pfad ist zu lang');
+  return b;
+}
+const join=(d,n)=>(d==='/'?'':d)+'/'+n;
+// Befehle an das KFF2 in einem Aufruf. Liefert die Daten der letzten Antwort.
+async function kff(job,...list){
+  const b=await web('/k',bytes(...list.map(([c,d=[]])=>[c,d.length,...d])),job);let i=0,out;
+  for(;i<b.length;i+=2+(b[i+1]||0)){if(b[i]!==1)throw err(b[i]);out=b.subarray(i+2,i+2+b[i+1])}
+  return out;
+}
+async function list(path){
+  const b=await web('/l',bytes(latin(path))),out=[];let done=false;
+  for(let i=0;i<b.length&&!done;){
+    if(b[i]!==1)throw err(b[i]);
+    let j=i+2,end=j+b[i+1];done=!b[i+1];i=end;
+    while(j<end){const n=b[j+9];out.push({folder:b[j]===1,size:num(b,j+1),date:date(num(b,j+5)),name:String.fromCharCode(...b.subarray(j+10,j+10+n))});j+=10+n}
+  }
+  if(!done)throw err(105);
+  return out;
+}
+const date=v=>v===0x5a210000||!(v>>>21&15)?null:new Date((v>>>25)+1980,(v>>>21&15)-1,v>>>16&31,v>>>11&31,v>>>5&63,(v&31)*2);
+function stamp(t){const d=new Date(t),y=d.getFullYear();return y<1980||y>2107?null:u32(((y-1980)<<25|(d.getMonth()+1)<<21|d.getDate()<<16|d.getHours()<<11|d.getMinutes()<<5|d.getSeconds()>>1)>>>0)}
+const table=Array.from({length:256},(_,n)=>{for(let k=0;k<8;k++)n=n&1?0xedb88320^n>>>1:n>>>1;return n>>>0});
+async function crc(f){let c=~0;for(let p=0;p<f.size;p+=1<<20)for(const v of new Uint8Array(await f.slice(p,p+(1<<20)).arrayBuffer()))c=table[(c^v)&255]^c>>>8;return ~c>>>0}
+const kind=e=>[+e.folder,...u32(e.folder?0:e.size)];
+// ---- Vorgänge
+const number=()=>1+crypto.getRandomValues(new Uint32Array(1))[0]%4e9;
+async function finish(id,j,when){
+  for(;;){const b=await kff(id,[VERIFY]);j.show('prüfen',num(b,0));if(b[4])break}
+  if(when)await kff(id,[STAMP,when]);
+  j.show('abschließen');await kff(id,[COMMIT]);
+}
+async function safely(id,work){try{await work()}catch(e){if(e.s!==102)try{await kff(id,[ABORT])}catch{}throw e}}
+async function upload(j,f,path,over){
+  if(f.size>16<<20)throw new Error('Höchstens 16 MB');
+  const id=number(),sum=await crc(f);j.size=f.size;
+  await safely(id,async()=>{
+    await kff(id,[BEGIN,[+over,...u32(f.size),...u32(sum),...latin(path)]]);
+    let pos=0,bad=0;
+    while(pos<f.size){
+      j.show('schreiben',pos);
+      try{
+        const b=await web('/w',bytes(u32(pos),new Uint8Array(await f.slice(pos,pos+PIECE).arrayBuffer())),id);
+        if(b[0]!==1&&b[0]!==10)throw err(b[0]);
+        if(b[0]===10&&++bad>20)throw err(10);
+        pos=num(b,1);
+      }catch(e){
+        // Kurze Störung: das KFF2 weiß, wie weit es ist
+        if(e instanceof Stop||(e.s&&e.s!==105&&e.s!==100)||++bad>20)throw e;
+        j.show('Verbindung unterbrochen, es geht gleich weiter');await new Promise(r=>setTimeout(r,2000));
+      }
+    }
+    await finish(id,j,stamp(f.lastModified));
+  });
+}
+async function download(j,e,path){
+  const id=number(),parts=[];j.size=e.size;
+  await safely(id,async()=>{
+    if(num(await kff(id,[OPEN,latin(path)]),0)!==e.size)throw err(11);
+    let pos=0,bad=0;
+    while(pos<e.size){
+      j.show('lesen',pos);
+      const b=await web(`/r?p=${pos}&n=${209*40}`,undefined,id);let last=1,old=pos;
+      for(let i=0;i<b.length;i+=2+(b[i+1]||0)){
+        if((last=b[i])!==1)break;
+        const part=b.slice(i+2,i+2+b[i+1]);if(part.length!==b[i+1])break;
+        parts.push(part);pos+=part.length;
+      }
+      if(last!==1&&last!==105)throw err(last);
+      if(pos===old&&++bad>10)throw err(105);
+    }
+    await kff(id,[ABORT]);
+  });
+  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(parts));a.download=e.name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),6e4);
+}
+async function copyFile(j,e,from,to,over){
+  const id=number();j.size=e.size;
+  await safely(id,async()=>{
+    await kff(id,[SOURCE,[...kind(e),...latin(from)]],[BEGIN,[2|+over,...u32(e.size),0,0,0,0,...latin(to)]]);
+    let pos=0;do{pos=num(await kff(id,[COPY]),0);j.show('kopieren',pos)}while(pos<e.size);
+    await finish(id,j,e.date&&stamp(e.date));
+  });
+}
+async function copyAll(j,e,from,to,over){
+  if(!e.folder)return copyFile(j,e,from,to,over);
+  await kff(number(),[MKDIR,latin(to)]);
+  for(const x of await list(from))await copyAll(j,x,join(from,x.name),join(to,x.name),false);
+}
+async function remove(j,e,path){
+  if(e.folder)for(const x of await list(path))await remove(j,x,join(path,x.name));
+  j.show('löschen: '+path);await kff(number(),[DELETE,[...kind(e),...latin(path)]]);
+}
+const move=(e,from,to)=>kff(number(),[SOURCE,[...kind(e),...latin(from)]],[RENAME,latin(to)]);
+// ---- Aufträge, einer nach dem anderen
+const jobs=[];let busy=false;
+function add(title,work){
+  const j={title,work,size:0,pos:0,text:'wartet',state:0,stop:false,show(t,p){if(j.stop)throw new Stop('Abgebrochen');j.text=t;if(p!==undefined)j.pos=p;draw()}};
+  jobs.push(j);draw();run();
+}
+async function run(){
+  if(busy)return;busy=true;
+  for(let j;j=jobs.find(x=>!x.state);){
+    j.state=1;j.begin=Date.now();
+    try{j.show('läuft');await j.work(j);j.state=2;j.text='fertig'}catch(e){j.state=3;j.text=e.message}
+    draw();
+  }
+  busy=false;setTimeout(()=>{jobs.splice(0,jobs.length,...jobs.filter(j=>j.state!==2));draw()},4000);
+  load();
+}
+function draw(){
+  const ul=$('jobs').firstElementChild;$('jobs').hidden=!jobs.length;ul.textContent='';
+  for(const j of jobs){
+    const li=document.createElement('li'),d=document.createElement('div'),b=document.createElement('button');
+    d.textContent=j.title+' – '+j.text+(j.state===1&&j.size?` (${size(Math.min(j.pos,j.size))} von ${size(j.size)})`:'');if(j.state===3)d.className='danger';
+    if(j.state===1&&j.size){const p=document.createElement('progress');p.max=j.size;p.value=j.pos;p.setAttribute('aria-label',j.title);d.append(p)}
+    b.textContent=j.state<2?'Abbrechen':'✕';if(j.state>1)b.setAttribute('aria-label','Entfernen');
+    b.onclick=()=>{if(j.state===1){j.stop=true;b.disabled=true}else{jobs.splice(jobs.indexOf(j),1);draw()}};li.append(d,b);ul.append(li);
+  }
+}
+addEventListener('beforeunload',e=>{if(busy)e.preventDefault()});
+// ---- Anzeige
+let here='/',items=[],picked=new Set(),clip=null,loading=0;
+const size=n=>n<1024?n+' B':n<1048576?(n/1024).toFixed(n<10240?1:0).replace('.',',')+' KB':(n/1048576).toFixed(1).replace('.',',')+' MB';
+function say(t){$('msg').hidden=!t;$('msg').firstElementChild.textContent=t||''}
+$('msg').lastElementChild.onclick=()=>say();
+async function load(to=here){
+  const n=++loading;$('state').textContent='lädt …';
+  try{
+    const l=await list(to);if(n!==loading)return;
+    if(to!==here){picked.clear();$('search').value=''}
+    here=to;items=l.sort((a,b)=>b.folder-a.folder||a.name.localeCompare(b.name,'de',{numeric:true}));
+    picked=new Set([...picked].filter(x=>l.some(e=>e.name===x)));say();show();state();
+  }catch(e){if(n===loading){say(e.message);show();state()}}
+}
+async function state(){
+  try{const s=JSON.parse(new TextDecoder().decode(await web('/s')));$('state').textContent=s.link==='on'?s.pi?'C128 verbunden':'C128 verbunden, ohne Pi':s.link==='other'?'Der C128 benutzt das Netz gerade selbst':'C128 nicht verbunden';$('state').title=`ESP32 ${s.version}, freier Speicher ${size(s.heap)}, mindestens ${size(s.least)}`;return s}
+  catch(e){$('state').textContent=e.message}
+}
+function show(){
+  const path=$('path');path.textContent='';let p='';
+  for(const [i,n] of ['KFF2-Karte',...here.split('/').filter(Boolean)].entries()){
+    if(i){path.append('›');p+='/'+n}
+    const b=document.createElement('button'),to=p||'/';b.textContent=n;b.onclick=()=>load(to);if(to===here)b.setAttribute('aria-current','page');path.append(b);
+  }
+  const q=$('search').value.toLowerCase(),ul=$('list');ul.textContent='';
+  for(const e of items.filter(e=>e.name.toLowerCase().includes(q))){
+    const li=document.createElement('li'),c=document.createElement('input'),b=document.createElement('button'),s=document.createElement('small'),d=document.createElement('small');
+    c.type='checkbox';c.checked=picked.has(e.name);c.setAttribute('aria-label',e.name+' auswählen');li.classList.toggle('on',c.checked);
+    if(clip?.cut&&clip.from===here&&clip.items.some(x=>x.name===e.name))li.classList.add('cut');
+    const pick=()=>{picked.has(e.name)?picked.delete(e.name):picked.add(e.name);show()};
+    c.onchange=pick;b.className='name';b.textContent=(e.folder?'📁 ':'')+e.name;b.onclick=()=>e.folder?load(join(here,e.name)):pick();
+    d.className='date';d.textContent=e.date?e.date.toLocaleString('de',{dateStyle:'short',timeStyle:'short'}):'';s.textContent=e.folder?'':size(e.size);
+    li.append(c,b,d,s);ul.append(li);
+  }
+  if(!ul.children.length)ul.innerHTML='<li class="empty" style="display:block;border:0">'+(q?'Nichts gefunden':'Hier liegt nichts')+'</li>';
+  const n=picked.size;$('sel').hidden=!n;$('count').textContent=n+' ausgewählt';$('ren').disabled=n!==1;$('get').disabled=chosen().some(e=>e.folder);$('get').title=$('get').disabled?'Ordner lassen sich nur auf der Seite des Raspberry Pi als ZIP laden':'';
+  $('clip').hidden=!clip;if(clip)$('cliptext').textContent=`${clip.items.length} zum ${clip.cut?'Verschieben':'Kopieren'} vorgemerkt`;
+}
+const chosen=()=>items.filter(e=>picked.has(e.name));
+function ask(text,yes,value,type='text'){
+  return new Promise(ok=>{const b=$('box'),v=$('val');$('ask').textContent=text;$('yes').textContent=yes;v.hidden=value===undefined;v.type=type;v.value=value||'';b.returnValue='';
+    b.onclose=()=>ok(b.returnValue?(value===undefined?true:v.value):null);b.showModal();if(!v.hidden){v.focus();v.select()}})
+}
+const taken=n=>items.find(e=>e.name.toLowerCase()===n.toLowerCase());
+async function send(files){
+  const dir=here;
+  for(const f of files){
+    const old=taken(f.name);
+    if(old?.folder){say('Dort gibt es einen Ordner mit dem Namen '+f.name);continue}
+    if(old&&!await ask(`„${f.name}“ gibt es schon. Ersetzen?`,'Ersetzen'))continue;
+    add(f.name+' hochladen',j=>upload(j,f,join(dir,f.name),!!old));
+  }
+}
+$('up').onclick=()=>$('file').click();$('file').onchange=async()=>{const f=[...$('file').files];$('file').value='';await send(f)};
+addEventListener('dragover',e=>{e.preventDefault();if(!$('app').hidden)document.body.classList.add('drop')});
+addEventListener('dragleave',e=>{if(!e.relatedTarget)document.body.classList.remove('drop')});
+addEventListener('drop',e=>{
+  e.preventDefault();document.body.classList.remove('drop');if($('app').hidden)return;
+  const all=[...e.dataTransfer.items].filter(i=>i.kind==='file'),f=all.filter(i=>!i.webkitGetAsEntry?.()?.isDirectory).map(i=>i.getAsFile());
+  if(f.length<all.length)say('Ganze Ordner gehen nur auf der Seite des Raspberry Pi. Bitte die Dateien darin auswählen');
+  send(f);
+});
+$('again').onclick=()=>load();$('search').oninput=show;$('none').onclick=()=>{picked.clear();show()};
+$('dir').onclick=async()=>{const n=(await ask('Name des neuen Ordners','Anlegen',''))?.trim(),dir=here;if(n)add(n+' anlegen',()=>{if(n.includes('/'))throw err(3);return kff(number(),[MKDIR,latin(join(dir,n))])})};
+$('ren').onclick=async()=>{const [e]=chosen(),dir=here,n=(await ask('Neuer Name','Umbenennen',e.name))?.trim();if(n&&n!==e.name)add(e.name+' umbenennen',()=>{if(n.includes('/'))throw err(3);return move(e,join(dir,e.name),join(dir,n))})};
+$('del').onclick=async()=>{
+  const l=chosen(),dir=here;
+  if(await ask(`${l.length===1?`„${l[0].name}“`:l.length+' Einträge'}${l.some(e=>e.folder)?' mit allem Inhalt':''} endgültig löschen? Einen Papierkorb gibt es nicht.`,'Löschen'))for(const e of l)add(e.name+' löschen',j=>remove(j,e,join(dir,e.name)));
+};
+$('get').onclick=()=>{const dir=here;for(const e of chosen())add(e.name+' herunterladen',j=>download(j,e,join(dir,e.name)))};
+const mark=cut=>{clip={cut,from:here,items:chosen()};picked.clear();show()};
+$('copy').onclick=()=>mark(false);$('cut').onclick=()=>mark(true);$('drop').onclick=()=>{clip=null;show()};
+$('paste').onclick=async()=>{
+  const c=clip,dir=here;clip=null;show();
+  for(const e of c.items){
+    const from=join(c.from,e.name),to=join(dir,e.name),old=taken(e.name);
+    if(e.folder&&(dir+'/').toLowerCase().startsWith((from+'/').toLowerCase())){say('Ein Ordner passt nicht in sich selbst');continue}
+    if(c.from===dir){say(c.cut?'Das liegt schon in diesem Ordner':'Kopieren geht nur in einen anderen Ordner');continue}
+    if(old&&(old.folder||e.folder||c.cut)){say(`„${e.name}“ gibt es dort schon`);continue}
+    if(old&&!await ask(`„${e.name}“ gibt es dort schon. Ersetzen?`,'Ersetzen'))continue;
+    add(e.name+(c.cut?' verschieben':' kopieren'),j=>c.cut?move(e,from,to):copyAll(j,e,from,to,!!old));
+  }
+};
+$('code').onclick=async()=>{const c=await ask('Den Code braucht der ESP32 nur, wenn hier noch nie ein Raspberry Pi oder Rechner mit REMOTE128 verbunden war. Er steht in C128.TXT auf der KFF2-Karte und hat 8 Zeichen.','Speichern','');if(c)try{await web('/code',c.trim());load()}catch(e){say(e.message)}};
+$('newpw').onclick=async()=>{const c=await ask('Neues Passwort, mindestens 8 Zeichen. Alle anderen Anmeldungen enden.','Ändern','','password');if(c)try{await web('/password',c);say()}catch(e){say(e.message)}};
+// ---- Anmeldung
+let first=false;
+async function start(){
+  try{
+    const s=JSON.parse(new TextDecoder().decode(await web('/s')));
+    $('app').hidden=!s.in;$('login').hidden=s.in;
+    if(s.in){show();load();space();return}
+    first=!s.set;$('enter').textContent=first?'Festlegen':'Anmelden';$('pw').autocomplete=first?'new-password':'current-password';
+    $('hint').textContent=first?'Bitte ein Passwort für diese Seite festlegen, mindestens 8 Zeichen. Die Verbindung ist nicht verschlüsselt, also keines verwenden, das auch woanders gilt.':'';$('pw').focus();
+  }catch(e){$('login').hidden=false;$('why').textContent=e.message}
+}
+async function space(){try{const b=await kff(number(),[SPACE]);$('space').textContent=`${size(num(b,0)*1024)} von ${size(num(b,4)*1024)} frei`}catch{}}
+$('login').onsubmit=async e=>{e.preventDefault();$('why').textContent='';try{await web(first?'/password':'/login',$('pw').value);$('pw').value='';start()}catch(e){$('why').textContent=e.message}};
+start();
+</script></html>

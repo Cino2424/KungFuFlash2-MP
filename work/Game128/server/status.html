@@ -1,0 +1,47 @@
+<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Kung Fu Flash 2 MP · Spielserver</title>
+<style>
+:root{color-scheme:dark;--ok:#7dff9b;--warn:#ffd84a;--bad:#ff7a7a;--dim:#9aa3c0}
+body{margin:0;background:#0b0d14;color:#e8eaf2;font:16px/1.45 ui-monospace,Menlo,monospace}
+main{max-width:960px;margin:auto;padding:20px}h1{font-size:20px;margin:0 0 12px;color:#7fe7ff}h2{font-size:16px;margin:28px 0 8px}
+#top{font-weight:700}.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}.dim{color:var(--dim)}
+.wrap{overflow-x:auto}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:7px 14px 7px 0;border-bottom:1px solid #262d45;vertical-align:top}
+th{color:var(--dim);font-weight:400;white-space:nowrap}td.n,th.n{text-align:right}
+#log{margin:0;padding:0;list-style:none}#log li{overflow-wrap:anywhere}a{color:inherit}.old{opacity:.45}button{font:inherit;color:inherit;background:#1b2136;border:1px solid #46507a;border-radius:4px;padding:3px 9px;cursor:pointer}button:hover{background:#2a3252}
+</style><main><h1>Spielserver</h1><p id="top" role="status">Lade …</p>
+<div id="all"><p id="games" class="dim"></p>
+<h2>Räume</h2><div class="wrap"><table id="rooms"></table></div>
+<h2>Verbunden</h2><div class="wrap"><table id="people"></table></div>
+<h2>Zuletzt</h2><ul id="log"></ul></div>
+<p><a href="/">Zu den Spielen</a></p></main>
+<script>
+const $=i=>document.getElementById(i),T='%TOKEN%';let seen=0;
+const el=(n,t,c='')=>{const e=document.createElement(n);e.textContent=t;e.className=c;return e};
+const span=s=>s<60?`${s} s`:s<3600?`${Math.floor(s/60)} min`:s<86400?`${Math.floor(s/3600)} h ${Math.floor(s%3600/60)} min`:`${Math.floor(s/86400)} Tage ${Math.floor(s%86400/3600)} h`;
+function table(id,head,rows,none){
+ const t=$(id);if(!rows.length){t.replaceChildren(el('caption',none,'dim'));t.caption.style.textAlign='left';return}
+ const h=document.createElement('tr');head.forEach(x=>{const c=el('th',x,x==='Ping'?'n':'');c.scope='col';h.append(c)});
+ t.replaceChildren(h,...rows.map(r=>{const x=document.createElement('tr');r.forEach(([s,c],i)=>{if(typeof s==='function'){const d=el('td','');d.append(s());return x.append(d)}x.append(el('td',s,(c||'')+(head[i]==='Ping'?' n':'')))});return x}))}
+function out(p){
+ const b=el('button','Hinauswerfen');b.dataset.nr=p.nr;b.setAttribute('aria-label',p.name+' hinauswerfen');
+ b.onclick=async()=>{if(!confirm(`${p.name} hinauswerfen? Die Adresse ${p.address||''} ${p.near?'aus dem privaten Netz wird nicht gesperrt':'bleibt einen Tag gesperrt'}.`))return;b.disabled=true;
+  try{await fetch('/kick',{method:'POST',headers:{'X-Token':T},body:JSON.stringify({nr:p.nr})})}catch{}};return b}
+function show(d){
+ const held=document.activeElement?.dataset?.nr;
+ $('top').textContent=`Läuft seit ${span(d.up)}. ${d.people.filter(p=>!p.away).length} verbunden, ${d.rooms.length} ${d.rooms.length===1?'Raum':'Räume'}.`+(d.banned?` ${d.banned} ${d.banned===1?'Adresse':'Adressen'} gesperrt.`:'');$('top').className='ok';
+ $('games').textContent='Eingerichtete Spiele: '+(d.games.join(', ')||'keine')+'. Andere Spiele erscheinen, sobald jemand sie spielt.';
+ table('rooms',['Spiel','Raum','Stand','Plätze'],d.rooms.map(r=>[[r.game],[r.name+(r.locked?' (mit Passwort)':'')],r.playing?[`spielt, Runde ${r.round}`,'ok']:[r.round?`zwischen den Runden, ${r.round} gespielt`:'wartet auf Mitspieler','warn'],[r.seats.map(s=>s||'frei').join(', ')]]),'Kein Raum offen.');
+ table('people',['Name','Spiel','Raum','Gerät','Ping','Dabei seit','Adresse',''],d.people.map(p=>[[p.name],[p.game],[p.room||'Raumliste'],[p.kind],
+  p.away?[`weg seit ${span(p.away)}`,'bad']:p.ping===null?['–','dim']:[`${p.ping} ms`,p.ping<150?'ok':p.ping<400?'warn':'bad'],[span(p.since)],[p.address||'–','dim'],p.guest?[()=>out(p)]:['']]),'Niemand verbunden.');
+ if(held)document.querySelector(`button[data-nr="${+held}"]`)?.focus();
+ $('log').replaceChildren(...d.log.map(([t,s])=>{const l=el('li','');l.append(el('span',new Date(t*1000).toLocaleTimeString('de-DE')+'  ','dim'),s);return l}));
+}
+async function tick(){
+ const stop=new AbortController(),t=setTimeout(()=>stop.abort(),4000);
+ try{const r=await fetch('/state',{method:'POST',headers:{'X-Token':T},body:'{}',signal:stop.signal});
+  if(r.status===401)return location.assign('/');if(r.status===403)return location.reload();
+  if(!r.ok)throw 0;show(await r.json());seen=Date.now();$('all').className=''}
+ catch{$('top').textContent='Der Spielserver antwortet nicht.'+(seen?` Letzter Stand vor ${span(Math.round((Date.now()-seen)/1000))}.`:'');$('top').className='bad';$('all').className='old'}
+ finally{clearTimeout(t);setTimeout(tick,document.hidden?10000:2000)}
+}
+tick();
+</script></html>

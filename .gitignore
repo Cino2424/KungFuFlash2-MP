@@ -1,0 +1,6 @@
+C128.TXT
+.env*
+__pycache__/
+*.log
+.DS_Store
+.pio/
